@@ -1,4 +1,4 @@
-// Portage, a file transfer app for Omarchy.
+// Airlift, a file transfer app for Omarchy.
 
 #include <QDir>
 #include <QGuiApplication>
@@ -22,17 +22,17 @@
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
-    app.setApplicationName("portage-transfer");
-    app.setApplicationVersion(PORTAGE_VERSION);
+    app.setApplicationName("airlift-transfer");
+    app.setApplicationVersion(AIRLIFT_VERSION);
 
-    // Matches the window to portage-transfer.desktop, so the compositor
+    // Matches the window to airlift-transfer.desktop, so the compositor
     // (Wayland app_id) and the launcher pick up the installed icon. The
     // compiled-in copy covers a run from build/, and needs qt6-svg.
-    app.setDesktopFileName("portage-transfer");
-    app.setWindowIcon(QIcon::fromTheme("portage-transfer", QIcon(":/portage-transfer.svg")));
+    app.setDesktopFileName("airlift-transfer");
+    app.setWindowIcon(QIcon::fromTheme("airlift-transfer", QIcon(":/airlift-transfer.svg")));
 
     const bool looking = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT");
-    // One Portage at a time: a second launch hands over what it was given.
+    // One Airlift at a time: a second launch hands over what it was given.
     SingleInstance instance;
     const QStringList arguments = app.arguments().mid(1);
     if (!looking && instance.handOver(arguments, QDir::currentPath()))

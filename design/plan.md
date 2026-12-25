@@ -1,11 +1,11 @@
-# Portage plan
+# Airlift plan
 
-Portage is Paper's sibling: the same Qt 6 / QML / C++17 stack, the same theme, type and controls, and the same habits in code. This plan covers the architecture every phase builds on, the threading and transfer rules that must hold from the start, the risks, and where it departs from the brief. It was written after reading Paper in full and after an independent review of the transfer engine and threading model (summarised in sections 2 to 4, with its sources at the end).
+Airlift is Paper's sibling: the same Qt 6 / QML / C++17 stack, the same theme, type and controls, and the same habits in code. This plan covers the architecture every phase builds on, the threading and transfer rules that must hold from the start, the risks, and where it departs from the brief. It was written after reading Paper in full and after an independent review of the transfer engine and threading model (summarised in sections 2 to 4, with its sources at the end).
 
 ## 1. Layout
 
 ```
-src/            C++ core (static library portage_core) and QML, compiled into the app and the tests
+src/            C++ core (static library airlift_core) and QML, compiled into the app and the tests
   main.cpp      the app: engine, context properties, OMARCHY_LOOK_* screenshots, second-launch hand-off
   theme.*       from Paper: Omarchy palette, light/dark, rounding, text size, contrast helpers
   translator.*  from Paper: Omarchy language, JSON catalogs in src/i18n
@@ -19,7 +19,7 @@ src/            C++ core (static library portage_core) and QML, compiled into th
   backend.*     the app's state and actions, exposed to QML as `backend`
   singleinstance.*    one process; a second launch hands its arguments over
   *.qml         the window and its controls (shared controls copied from Paper)
-tests/          Qt Test: portage_tests.cpp, in-process fakes, the real Main.qml offscreen
+tests/          Qt Test: airlift_tests.cpp, in-process fakes, the real Main.qml offscreen
 bin/            build, test, update, look
 share/          icon and .desktop file
 design/         brief.md (source of truth), plan.md, screenshots/
@@ -81,14 +81,14 @@ Designed now so phase 1 does not have to be torn up.
 - **`TransferEngine`** (GUI thread) owns the queue, scheduling, retry timers and each batch's conflict answer.
 - **States:** Queued → Waiting for a connection → Preparing (stat both ends) → [Asking about a conflict] → Transferring → Finalizing → Verifying → Done. A retryable error goes to RetryWait and back to Queued; Paused and Cancelled from any live state; Failed stays listed until dismissed. On launch, anything that was mid-transfer comes back Queued to resume. A server that needs keyboard-interactive sign-in comes back Paused, so a two-factor prompt never appears unannounced.
 - **The file system owns safe writes.** `openWrite` takes `{safe, confined folder, expected size, mtime, content type}` and returns a stream with `write`, `commit` (rename into place, complete the multipart upload, set mtime) and `abort(keep for resume)`. `commit` reports whether a partial file was used and any note such as "Written directly: the server refused the rename." The engine never asks which protocol it is writing to.
-- **Partial files** are named `.<name>.<id>.portage-part` (cut to fit 255 bytes), opened with `O_EXCL` beneath the destination folder without following symlinks, and renamed into place with `RENAME_NOREPLACE` unless the user chose Replace.
+- **Partial files** are named `.<name>.<id>.airlift-part` (cut to fit 255 bytes), opened with `O_EXCL` beneath the destination folder without following symlinks, and renamed into place with `RENAME_NOREPLACE` unless the user chose Replace.
 - **Resume** only when the source's size and mtime (and ETag on S3) match the journal, and always from the journaled contiguous checkpoint, never from the size of the remote partial: with several writes in flight, a crash can leave holes behind the last one that landed. Local partials are synced before each checkpoint.
 - **Verification:** byte count always; `Content-MD5` per S3 PUT and part; **SFTP against OpenSSH and plain FTP have no checksum, so they verify by byte count only**, and the details say so.
 - **Retry:** full jitter, delay random in [0, min(60 s, 1 s × 2ⁿ)], at most 6 attempts, honouring `Retry-After`; for network errors, timeouts, 429 and 5xx; never for a refused login, a full disk or quota, denied permission, a rejected name or a host key problem. A transfer is stalled after 60 s without bytes.
 - **Between servers:** a bounded ring (8 × 1 MiB) between the two connection threads. Memory stays below ring size plus parts in flight times part size.
 - **Progress is polled, not signalled.** Workers update atomic counters; a 100 ms timer, running only while transfers run, reads them, smooths speed over about 5 s, and sends one merged `dataChanged` to the transfer list and to any pane showing an arriving row. QML animates between readings.
 - **The signature moment:** once a job's conflict is settled, every pane showing the destination folder inserts the row in its sorted place with state Arriving. Its fill follows `progress` with a short animation, its text settles to full strength when verified, and a refresh never replaces an Arriving row. Only delegates in view exist, so only rows in view animate.
-- **Journal:** SQLite in WAL mode at `~/.local/state/portage-transfer/journal.sqlite3` (0600), state changes written at once, progress checkpointed every 2 s or 8 MiB. Tables: `batch` (conflict answer, notified), `transfer` (endpoints, paths, source size, mtime and ETag, checkpoint, opaque resume state, write note, attempts, redacted error), `transfer_chunk` (multipart parts and their ETags), `abandoned_upload` (only uploads Portage started). No secret goes in any column.
+- **Journal:** SQLite in WAL mode at `~/.local/state/airlift-transfer/journal.sqlite3` (0600), state changes written at once, progress checkpointed every 2 s or 8 MiB. Tables: `batch` (conflict answer, notified), `transfer` (endpoints, paths, source size, mtime and ETag, checkpoint, opaque resume state, write note, attempts, redacted error), `transfer_chunk` (multipart parts and their ETags), `abandoned_upload` (only uploads Airlift started). No secret goes in any column.
 
 ## 5. Risks
 
@@ -109,8 +109,8 @@ Designed now so phase 1 does not have to be torn up.
 - **"Every request carries an id."** Ids only hide late answers; each request also carries a cancel token, so leaving a 50,000-entry folder actually stops listing it.
 - **libssh and `~/.ssh/config`.** ProxyJump is native from libssh 0.11 (Arch has 0.12), IdentityAgent from 0.10, and `Match` is supported except `canonical` and `final`. Not supported: `CanonicalizeHostname`, `HostKeyAlias`, `CheckHostIP`, `UpdateHostKeys`, `VerifyHostKeyDNS`. Phase 2 tests and documents this.
 - **libsecret, not a hand-written D-Bus client.** It handles the Secret Service's encrypted session and unlock prompts; its synchronous calls run on a secrets thread.
-- **rclone's `x-amz-meta-mtime`** is decimal seconds since the epoch with nanoseconds (`%lld.%09d`). Listings do not return metadata, so listings show LastModified and Portage reads the header only for conflicts and transfers. S3 cannot change an object's mtime without a copy, so `SetModifiedTime` is off for S3 except at upload.
-- **FTP upload to a temporary name, then rename,** goes through curl's `POSTQUOTE` `RNFR`/`RNTO`, relative to curl's working folder. Many servers refuse to rename onto an existing file; then Portage deletes and renames, and the details say the replace was not atomic.
+- **rclone's `x-amz-meta-mtime`** is decimal seconds since the epoch with nanoseconds (`%lld.%09d`). Listings do not return metadata, so listings show LastModified and Airlift reads the header only for conflicts and transfers. S3 cannot change an object's mtime without a copy, so `SetModifiedTime` is off for S3 except at upload.
+- **FTP upload to a temporary name, then rename,** goes through curl's `POSTQUOTE` `RNFR`/`RNTO`, relative to curl's working folder. Many servers refuse to rename onto an existing file; then Airlift deletes and renames, and the details say the replace was not atomic.
 - **Delete asks, and local delete also goes to the trash with `Z` to undo.** Asking before a recoverable action is friction; I would ask only before permanent (remote) deletes. Phase 1 follows the brief and asks; say if you want the quieter behaviour.
 
 ## 7. Decisions where the brief and Paper are silent
@@ -126,12 +126,12 @@ Each is the quieter option, and cheap to change.
 - **`F2` with several items selected** says to select one: batch rename is phase 6.
 - **`C` on the local disk** copies a `file://` link; `Shift+C` the path.
 - **`Ctrl+L`** takes a path, with `~` and paths relative to the folder shown; completing names with `Tab` waits for a later phase, since it needs listings off the GUI thread.
-- **Recent folders** (the last 30) join the places in `Ctrl+P`, kept in `~/.local/state/portage-transfer/state.json` with each pane's last location, so Portage opens where you left it.
+- **Recent folders** (the last 30) join the places in `Ctrl+P`, kept in `~/.local/state/airlift-transfer/state.json` with each pane's last location, so Airlift opens where you left it.
 - **Hidden files** are one setting for both panes, kept between runs.
 - **Names are made visible:** control characters show as their Unicode control pictures (␊) and bidirectional controls as `‹U+202E›`, everywhere a name is shown.
 - **The `PortalFilePicker`** is copied in phase 2, where choosing a key file first needs it, and `RoundedCorners` in phase 6, for preview thumbnails; copying them now would leave them unused. The `Prompter`, the connection pool and the log redactor wait for phase 2 for the same reason.
 - **English only.** Every string is in `src/i18n/en.json`; Paper's Danish and Arabic catalogs are not carried over. Right-to-left layout is tested with Arabic chosen and no catalog.
-- **The `sftp`, `ftp` and `ftps` URL schemes are registered in phase 2,** when Portage can open them. Phase 1's second launch raises the window and opens a local path or `file://` URL.
+- **The `sftp`, `ftp` and `ftps` URL schemes are registered in phase 2,** when Airlift can open them. Phase 1's second launch raises the window and opens a local path or `file://` URL.
 - **The test and release workflows** and the AUR files arrive in phase 8, as the brief orders; `packaging/PKGBUILD`, which `bin/update` builds, comes with phase 1.
 
 ## Sources checked for this plan

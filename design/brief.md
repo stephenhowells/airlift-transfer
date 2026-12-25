@@ -1,6 +1,6 @@
-# Portage: build brief
+# Airlift: build brief
 
-You are building **Portage**, a native file-transfer app for Omarchy (Arch Linux, Hyprland, Wayland). It is inspired by Panic's Transmit: two panes, servers one keystroke away, transfers you can trust. It must support **SFTP, FTP/FTPS, Amazon S3 (and S3-compatible services) and Cloudflare R2**, plus the local disk.
+You are building **Airlift**, a native file-transfer app for Omarchy (Arch Linux, Hyprland, Wayland). It is inspired by Panic's Transmit: two panes, servers one keystroke away, transfers you can trust. It must support **SFTP, FTP/FTPS, Amazon S3 (and S3-compatible services) and Cloudflare R2**, plus the local disk.
 
 It is a sibling of **Paper** (`https://github.com/stephenhowells/paper`), an app you already built for me. The bar is simple: put side by side, the two must look like the same person made them.
 
@@ -34,10 +34,10 @@ Never claim something works unless you ran it. Say plainly what you could not te
 
 ## 2. Name and identity
 
-- Visible name: **Portage**.
-- Binary, package, Wayland app id, `.desktop` file, icon and config folder: **`portage-transfer`**. Gentoo's package manager already owns the name `portage`, including in the AUR. Paper solved the same problem with `paper-reader`.
-- Paths: `~/.config/portage-transfer`, `~/.cache/portage-transfer`, `~/.local/state/portage-transfer`.
-- Icon: a flat, geometric SVG in the same family as Paper's (one simple object on a solid rounded square). Draw a canoe in profile on a deep lake-blue square. It must read at 16 px. Compare it beside Paper's icon at 16, 32, 64 and 128 px.
+- Visible name: **Airlift**.
+- Binary, package, Wayland app id, `.desktop` file, icon and config folder: **`airlift-transfer`**. The AUR's `airlift-bin`, an Airtable uploader, already installs `/usr/bin/airlift` and provides `airlift`. Paper solved the same problem with `paper-reader`.
+- Paths: `~/.config/airlift-transfer`, `~/.cache/airlift-transfer`, `~/.local/state/airlift-transfer`.
+- Icon: a flat, geometric SVG in the same family as Paper's (one simple object on a solid rounded square). Draw a plane in flight, climbing to the upper right, on a system-blue square (#0A84FF, the blue that matches Paper's yellow). It must read at 16 px. Compare it beside Paper's icon at 16, 32, 64 and 128 px.
 - License: MIT.
 
 ## 3. Stack
@@ -53,7 +53,7 @@ Same as Paper: **C++17, Qt 6 / QML, CMake**, a static core library shared by the
 | Secrets | Secret Service through `libsecret` | Credentials never touch a file |
 | Transfer journal | SQLite through Qt SQL | Survives a crash |
 
-Write the SigV4 signer yourself with `QCryptographicHash` and `QMessageAuthenticationCode`. curl's `CURLOPT_AWS_SIGV4` signs request headers only, and Portage also needs presigned links. One signer should do both. Test it against AWS's published examples.
+Write the SigV4 signer yourself with `QCryptographicHash` and `QMessageAuthenticationCode`. curl's `CURLOPT_AWS_SIGV4` signs request headers only, and Airlift also needs presigned links. One signer should do both. Test it against AWS's published examples.
 
 **Copy these from Paper and adapt them** (same owner, MIT; keep the Omacut and Omarchy credits): `Theme`, `Translator`, `PortalFilePicker`, `SwipeGesture`, `WheelClock`, `RowHighlight`, `LineIcon`, `Field`, `PrimaryButton`, `ConfirmDialog`, `NameDialog`, `PickerDialog`, `HelpOverlay`, `Toast`, `WheelScroll`, `RoundedCorners`, and the Instrument Sans files with their licence. `Theme` has Paper's settings path hard-coded, so change it. Rename anything that says Paper, Miniflux, feed or article. Leave out Literata, which is a reading face.
 
@@ -156,7 +156,7 @@ Keep Paper's meanings where they exist. Single-key shortcuts are off while typin
 - **Threading.** The GUI thread never does network or disk-heavy work. Connections live on worker threads, and **a libssh session or curl easy handle is only ever touched by one thread**. Results return as queued signals. Every request carries an id, so a late answer from a folder I already left is dropped.
 - **Connections.** One for browsing and separate ones for transfers, so browsing stays quick during a large upload. The number per server is a setting (default 3 for SFTP and FTP), since servers limit them. If the server refuses more, fall back to fewer without failing.
 - **Listings.** Show the last known listing at once, then refresh it in place without losing the selection or scroll position. Models must handle 50,000 entries.
-- **Second launch.** One process and one window. Launching again raises it. `portage-transfer sftp://user@host/path` opens that location. Register the `sftp`, `ftp` and `ftps` URL schemes, but do not make Portage the default handler.
+- **Second launch.** One process and one window. Launching again raises it. `airlift-transfer sftp://user@host/path` opens that location. Register the `sftp`, `ftp` and `ftps` URL schemes, but do not make Airlift the default handler.
 - **Errors** are one typed value (kind, plain message, raw detail, whether a retry can help), not strings.
 
 ## 7. Transfers
@@ -202,7 +202,7 @@ This is the part that has to be right.
 - **Folders are prefixes.** Hide zero-byte folder markers. Handle keys with `//`, a leading `/`, and names that exist both as an object and as a prefix.
 - **Rename is copy then delete.** Run it as a transfer with progress, and delete the original only after the copy is confirmed. Before a folder rename, say how many objects it will touch.
 - Use multipart above 64 MiB. Part size is the larger of 16 MiB and the size needed to stay within 10,000 parts, rounded up to a whole MiB. **Every part but the last must be the same size** (R2 requires it). Upload parts in parallel.
-- Journal the upload id and finished parts so uploads resume. Abort the multipart upload on cancel, and offer to clean up abandoned ones that Portage started.
+- Journal the upload id and finished parts so uploads resume. Abort the multipart upload on cancel, and offer to clean up abandoned ones that Airlift started.
 - `CopyObject` and `CompleteMultipartUpload` can return 200 with an error in the body. Read the body before calling it done.
 - An ETag is not an MD5 for multipart uploads. Do not use it as one.
 - Set `Content-Type` from the file. Store the modified time as `x-amz-meta-mtime`, in the format rclone uses.
@@ -213,7 +213,7 @@ A first-class choice in the new-server form, not "S3 with a custom endpoint".
 
 - Fields: account ID, access key ID, secret access key, jurisdiction (Default, EU, US, FedRAMP), optional bucket, optional public address.
 - Build the endpoint: `https://<account>.r2.cloudflarestorage.com`, or `https://<account>.<eu|us|fedramp>.r2.cloudflarestorage.com`. The region is `auto`. If I paste the whole endpoint into the account field, take it apart.
-- **Object-level R2 tokens cannot list buckets.** This is the usual setup, so a refused `ListBuckets` is not a failed login. Ask: "This token can't list buckets. Which bucket should Portage open?"
+- **Object-level R2 tokens cannot list buckets.** This is the usual setup, so a refused `ListBuckets` is not a failed login. Ask: "This token can't list buckets. Which bucket should Airlift open?"
 - On a signature mismatch, suggest that the raw API token was pasted in place of the secret access key.
 - R2 has no ACLs or object tagging. Hide them.
 - R2 limits writes to the same key to one per second and answers 429. Space out repeated saves of one file.

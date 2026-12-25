@@ -6,7 +6,7 @@ import QtQuick
 // notch as about 15 px, and Qt's Flickable scrolls by that, so the wheel
 // would crawl.
 //
-// A touchpad scrolls as Chromium does on Wayland, so Portage feels like the
+// A touchpad scrolls as Chromium does on Wayland, so Airlift feels like the
 // browser beside it: the page moves twelve times the touchpad's value (on
 // Omarchy, whose touchpad scroll factor is 0.4, about five times the
 // fingers' travel), a frame at a time, and when the fingers lift it carries
@@ -32,7 +32,7 @@ MouseArea {
     // goes on to its parent, the Flickable.
     parent: flickable
     anchors.fill: parent
-    LoggingCategory { id: scrollLog; name: "portage.scroll"; defaultLogLevel: LoggingCategory.Warning }
+    LoggingCategory { id: scrollLog; name: "airlift.scroll"; defaultLogLevel: LoggingCategory.Warning }
     // Takes only the wheel: clicks, drags and hovers reach what is below.
     acceptedButtons: Qt.NoButton
 

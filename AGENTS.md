@@ -1,15 +1,15 @@
-# Portage
+# Airlift
 
-A calm, keyboard-first file transfer app for Omarchy (Arch, Hyprland, Wayland), in C++17, Qt 6 / QML and CMake. Visible name **Portage**; binary, package, Wayland app id, `.desktop` file, icon and config folder **`portage-transfer`** (Gentoo owns `portage`).
+A calm, keyboard-first file transfer app for Omarchy (Arch, Hyprland, Wayland), in C++17, Qt 6 / QML and CMake. Visible name **Airlift**; binary, package, Wayland app id, `.desktop` file, icon and config folder **`airlift-transfer`** (the AUR's `airlift-bin` owns `airlift`).
 
-`design/brief.md` is the source of truth. `design/plan.md` holds the architecture, the threading rules, the transfer design, and every decision the brief left open. Read both before changing behaviour. Portage is a sibling of Paper (`https://github.com/stephenhowells/paper`): where the brief is silent, do what Paper does; where Paper is silent, choose the quieter option and note it in `design/plan.md`.
+`design/brief.md` is the source of truth. `design/plan.md` holds the architecture, the threading rules, the transfer design, and every decision the brief left open. Read both before changing behaviour. Airlift is a sibling of Paper (`https://github.com/stephenhowells/paper`): where the brief is silent, do what Paper does; where Paper is silent, choose the quieter option and note it in `design/plan.md`.
 
 ## Commands
 
 ```bash
 bin/build                 # configure and build into build/ (Release)
 bin/test                  # build, then run the Qt tests offscreen (ctest); bin/test -V for every test function
-build/portage_tests windowFitsANarrowTile   # one test function
+build/airlift_tests windowFitsANarrowTile   # one test function
 bin/look                  # the phase screenshots into design/screenshots/ (see Looking)
 cmake --install build --prefix ~/.local    # into the launcher, before it is packaged
 ```
@@ -18,10 +18,10 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 
 ## Layout
 
-- `src/*.cpp, src/*.h` (except `main.cpp`) form the static library `portage_core`, shared by the app and the tests; a new file there needs no CMake line.
+- `src/*.cpp, src/*.h` (except `main.cpp`) form the static library `airlift_core`, shared by the app and the tests; a new file there needs no CMake line.
 - `src/*.qml` and the fonts are compiled in through `src/resources.qrc`; **a new QML file needs a line there**.
 - `src/i18n/en.json` lists every string passed to `qsTr`/`tr`.
-- `tests/portage_tests.cpp` is the one test binary; `tests/fakefilesystem.h` is the in-process fake file system.
+- `tests/airlift_tests.cpp` is the one test binary; `tests/fakefilesystem.h` is the in-process fake file system.
 
 ## Conventions
 

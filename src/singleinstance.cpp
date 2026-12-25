@@ -34,8 +34,8 @@ SingleInstance::SingleInstance(const QString &socket, QObject *parent)
 QString SingleInstance::defaultSocket() {
     const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     if (!runtime.isEmpty())
-        return runtime + "/portage-transfer.socket";
-    return QDir::tempPath() + QStringLiteral("/portage-transfer-%1.socket").arg(getuid());
+        return runtime + "/airlift-transfer.socket";
+    return QDir::tempPath() + QStringLiteral("/airlift-transfer-%1.socket").arg(getuid());
 }
 
 bool SingleInstance::handOver(const QStringList &arguments, const QString &directory) {
@@ -46,7 +46,7 @@ bool SingleInstance::handOver(const QStringList &arguments, const QString &direc
     const QJsonObject message{{"arguments", QJsonArray::fromStringList(arguments)}, {"directory", directory}};
     socket.write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
     socket.flush();
-    // Taken once the first answers; a Portage that is stuck doesn't count.
+    // Taken once the first answers; an Airlift that is stuck doesn't count.
     return socket.waitForReadyRead(2000) && socket.readLine().startsWith("ok");
 }
 
@@ -54,7 +54,7 @@ bool SingleInstance::listen() {
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
     if (m_server.listen(m_socket))
         return true;
-    // A socket left by a Portage that crashed: nothing answered handOver().
+    // A socket left by an Airlift that crashed: nothing answered handOver().
     QLocalServer::removeServer(m_socket);
     return m_server.listen(m_socket);
 }

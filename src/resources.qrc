@@ -17,7 +17,7 @@
         <file alias="WheelScroll.qml">WheelScroll.qml</file>
         <file alias="fonts/InstrumentSans.ttf">fonts/InstrumentSans.ttf</file>
         <file alias="fonts/InstrumentSans-Italic.ttf">fonts/InstrumentSans-Italic.ttf</file>
-        <file alias="portage-transfer.svg">../share/portage-transfer.svg</file>
+        <file alias="airlift-transfer.svg">../share/airlift-transfer.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
     </qresource>
 </RCC>

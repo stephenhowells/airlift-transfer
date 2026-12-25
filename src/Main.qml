@@ -10,10 +10,10 @@ ApplicationWindow {
     minimumWidth: 640
     minimumHeight: 460
     visible: true
-    title: "Portage"
+    title: "Airlift"
     color: theme.background
     font.pixelSize: win.ui
-    // Instrument Sans ships with Portage, as with Paper. Scripts it doesn't
+    // Instrument Sans ships with Airlift, as with Paper. Scripts it doesn't
     // cover, such as Arabic or Japanese, fall back to the system's fonts.
     font.family: sans.status === FontLoader.Ready ? sans.font.family : "Sans Serif"
     FontLoader { id: sans; source: "qrc:/fonts/InstrumentSans.ttf" }
@@ -409,7 +409,7 @@ ApplicationWindow {
 
     // Rows a little tighter than Material's 48 px, closer to the text, lit
     // under the pointer.
-    component PortageMenuItem: MenuItem {
+    component AirliftMenuItem: MenuItem {
         id: menuItem
         // A setting that is on: a check at the trailing end, so every label
         // keeps its place.
@@ -439,12 +439,12 @@ ApplicationWindow {
 
     // A menu on an opaque surface of its own: Material draws the menu's
     // inside an elevation effect, which the software renderer leaves out.
-    component PortageMenu: Menu {
-        id: portageMenu
+    component AirliftMenu: Menu {
+        id: airliftMenu
         readonly property real widest: {
             let width = 0
-            for (let i = 0; i < portageMenu.count; ++i) {
-                const row = portageMenu.itemAt(i)
+            for (let i = 0; i < airliftMenu.count; ++i) {
+                const row = airliftMenu.itemAt(i)
                 if (row)
                     width = Math.max(width, row.implicitWidth)
             }
@@ -453,42 +453,42 @@ ApplicationWindow {
         Material.roundedScale: theme.corner
         topPadding: Math.round(win.ui * 0.35)
         bottomPadding: Math.round(win.ui * 0.35)
-        delegate: PortageMenuItem {}
+        delegate: AirliftMenuItem {}
         background: Rectangle {
-            implicitWidth: Math.max(Math.round(win.ui * 14), Math.ceil(portageMenu.widest))
+            implicitWidth: Math.max(Math.round(win.ui * 14), Math.ceil(airliftMenu.widest))
             color: theme.background
             border.color: theme.colors.selection
             radius: theme.corner
         }
     }
 
-    component PortageSeparator: MenuSeparator {
+    component AirliftSeparator: MenuSeparator {
         topPadding: Math.round(win.ui * 0.2)
         bottomPadding: Math.round(win.ui * 0.2)
         contentItem: Rectangle { implicitHeight: 1; color: theme.colors.selection }
     }
 
-    PortageMenu {
+    AirliftMenu {
         id: optionsMenu
         objectName: "optionsMenu"
-        PortageMenuItem {
+        AirliftMenuItem {
             readonly property bool pinned: backend.places.some((place) => place.path === win.focused.path)
             text: pinned ? qsTr("Unpin This Folder") : qsTr("Pin This Folder")
             onTriggered: pinned ? backend.unpin(win.focused.path) : backend.pin(win.side)
         }
-        PortageMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
-        PortageMenuItem { text: qsTr("Go to Folder…"); onTriggered: win.focusedView.openPath() }
-        PortageSeparator {}
-        PortageMenuItem {
+        AirliftMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
+        AirliftMenuItem { text: qsTr("Go to Folder…"); onTriggered: win.focusedView.openPath() }
+        AirliftSeparator {}
+        AirliftMenuItem {
             text: qsTr("Show Hidden Files")
             toggle: true
             ticked: backend.showHidden
             onTriggered: backend.showHidden = !backend.showHidden
         }
-        PortageMenuItem { text: qsTr("Sort by Name"); toggle: true; ticked: backend.sortField === 0; onTriggered: win.setSort(0) }
-        PortageMenuItem { text: qsTr("Sort by Size"); toggle: true; ticked: backend.sortField === 1; onTriggered: win.setSort(1) }
-        PortageMenuItem { text: qsTr("Sort by Modified"); toggle: true; ticked: backend.sortField === 2; onTriggered: win.setSort(2) }
-        PortageMenuItem {
+        AirliftMenuItem { text: qsTr("Sort by Name"); toggle: true; ticked: backend.sortField === 0; onTriggered: win.setSort(0) }
+        AirliftMenuItem { text: qsTr("Sort by Size"); toggle: true; ticked: backend.sortField === 1; onTriggered: win.setSort(1) }
+        AirliftMenuItem { text: qsTr("Sort by Modified"); toggle: true; ticked: backend.sortField === 2; onTriggered: win.setSort(2) }
+        AirliftMenuItem {
             text: qsTr("Reverse Order")
             toggle: true
             ticked: backend.sortDescending
@@ -498,16 +498,16 @@ ApplicationWindow {
                 rightPane.revealHeader()
             }
         }
-        PortageSeparator {}
-        PortageMenuItem {
+        AirliftSeparator {}
+        AirliftMenuItem {
             text: theme.light ? qsTr("Switch to Dark") : qsTr("Switch to Light")
             onTriggered: theme.toggleAppearance()
         }
-        PortageMenuItem { text: qsTr("Keyboard Shortcuts"); onTriggered: help.open() }
+        AirliftMenuItem { text: qsTr("Keyboard Shortcuts"); onTriggered: help.open() }
     }
 
     // The menu for a row: what the keyboard's keys do, by pointer.
-    PortageMenu {
+    AirliftMenu {
         id: rowMenu
         objectName: "rowMenu"
         property int side: 0
@@ -518,18 +518,18 @@ ApplicationWindow {
             rowMenu.many = win.focused.selection().length > 1
             win.popupAt(rowMenu, at)
         }
-        PortageMenuItem { text: qsTr("Open"); enabled: !rowMenu.many; onTriggered: win.openCurrent() }
-        PortageMenuItem { text: qsTr("Info"); enabled: !rowMenu.many; onTriggered: win.showInfo() }
-        PortageMenuItem { text: qsTr("Rename…"); enabled: !rowMenu.many; onTriggered: win.rename() }
-        PortageSeparator {}
-        PortageMenuItem { text: qsTr("Copy Link"); onTriggered: backend.copyLink(rowMenu.side) }
-        PortageMenuItem { text: qsTr("Copy Path"); onTriggered: backend.copyPath(rowMenu.side) }
-        PortageSeparator {}
-        PortageMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
-        PortageMenuItem { text: qsTr("Move to Trash…"); onTriggered: win.askTrash() }
+        AirliftMenuItem { text: qsTr("Open"); enabled: !rowMenu.many; onTriggered: win.openCurrent() }
+        AirliftMenuItem { text: qsTr("Info"); enabled: !rowMenu.many; onTriggered: win.showInfo() }
+        AirliftMenuItem { text: qsTr("Rename…"); enabled: !rowMenu.many; onTriggered: win.rename() }
+        AirliftSeparator {}
+        AirliftMenuItem { text: qsTr("Copy Link"); onTriggered: backend.copyLink(rowMenu.side) }
+        AirliftMenuItem { text: qsTr("Copy Path"); onTriggered: backend.copyPath(rowMenu.side) }
+        AirliftSeparator {}
+        AirliftMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
+        AirliftMenuItem { text: qsTr("Move to Trash…"); onTriggered: win.askTrash() }
     }
 
-    PortageMenu {
+    AirliftMenu {
         id: placeMenu
         objectName: "placeMenu"
         property string path
@@ -537,8 +537,8 @@ ApplicationWindow {
             placeMenu.path = path
             win.popupAt(placeMenu, at)
         }
-        PortageMenuItem { text: qsTr("Open in the Other Pane"); onTriggered: { win.otherPane(); win.focused.open(placeMenu.path) } }
-        PortageMenuItem { text: qsTr("Remove from Places"); onTriggered: backend.unpin(placeMenu.path) }
+        AirliftMenuItem { text: qsTr("Open in the Other Pane"); onTriggered: { win.otherPane(); win.focused.open(placeMenu.path) } }
+        AirliftMenuItem { text: qsTr("Remove from Places"); onTriggered: backend.unpin(placeMenu.path) }
     }
 
     ConfirmDialog { id: confirm; objectName: "confirm" }

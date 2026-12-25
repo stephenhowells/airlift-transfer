@@ -225,8 +225,8 @@ struct Window {
     Window(QTemporaryDir &dir)
         : oldHome(qgetenv("HOME")), translator((qputenv("HOME", dir.path().toUtf8()), dir.filePath("language"))),
           theme(dir.path()) {
-        backend = std::make_unique<Backend>(Backend::Folders{dir.filePath(".config/portage-transfer"),
-                                                             dir.filePath(".local/state/portage-transfer"), dir.path()});
+        backend = std::make_unique<Backend>(Backend::Folders{dir.filePath(".config/airlift-transfer"),
+                                                             dir.filePath(".local/state/airlift-transfer"), dir.path()});
         backend->opener = [this](const QUrl &url) {
             opened << url.toLocalFile();
             return true;
@@ -260,7 +260,7 @@ struct Window {
 
 } // namespace
 
-class PortageTests : public QObject {
+class AirliftTests : public QObject {
     Q_OBJECT
 
     // Every XDG folder points here, so nothing a test does reaches the
@@ -795,13 +795,13 @@ private slots:
         QTRY_COMPARE(left->path(), dir.filePath("Code/site"));
         w.backend->pin(0);
         QCOMPARE(w.backend->places().size(), 3);
-        const QString config = dir.filePath(".config/portage-transfer/config.json");
+        const QString config = dir.filePath(".config/airlift-transfer/config.json");
         QCOMPARE(QFile::permissions(config), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadUser | QFileDevice::WriteUser);
         QCOMPARE(QFile::permissions(QFileInfo(config).absolutePath()) & 0x0077, QFileDevice::Permissions());
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
-    // Portage opens where it was left.
+    // Airlift opens where it was left.
     void panesOpenWhereTheyWereLeft() {
         QTemporaryDir dir;
         makeHome(dir.path());
@@ -811,7 +811,7 @@ private slots:
             w.backend->left()->open(dir.filePath("Code/site"));
             QTRY_COMPARE(w.backend->left()->model()->rowCount(), 4);
         }
-        const QString state = dir.filePath(".local/state/portage-transfer/state.json");
+        const QString state = dir.filePath(".local/state/airlift-transfer/state.json");
         QCOMPARE(QFile::permissions(state) & 0x0077, QFileDevice::Permissions());
         Window w(dir);
         QVERIFY(w.window);
@@ -891,7 +891,7 @@ private slots:
     // A second launch hands its arguments to the first and is done.
     void aSecondLaunchHandsOver() {
         QTemporaryDir dir;
-        const QString socket = dir.filePath("portage.socket");
+        const QString socket = dir.filePath("airlift.socket");
         SingleInstance first(socket);
         QVERIFY(first.listen());
         QSignalSpy launched(&first, &SingleInstance::launched);
@@ -1029,9 +1029,9 @@ private slots:
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setAttribute(Qt::AA_Use96Dpi, true);
-    PortageTests tests;
+    AirliftTests tests;
     QTEST_SET_MAIN_SOURCE_PATH
     return QTest::qExec(&tests, argc, argv);
 }
 
-#include "portage_tests.moc"
+#include "airlift_tests.moc"

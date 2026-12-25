@@ -27,12 +27,12 @@ class Theme : public QObject {
     Q_PROPERTY(QColor selection READ selection NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
     Q_PROPERTY(int radius READ radius NOTIFY changed)
-    // The one corner every box in Portage shares: dialogs, menus, fields,
+    // The one corner every box in Airlift shares: dialogs, menus, fields,
     // buttons, selected rows and thumbnails. It follows the desktop's
     // rounding, kept between 6 and 10 so a box never looks square or soft.
     Q_PROPERTY(int corner READ corner NOTIFY changed)
     // The desktop's text size in px, as `omarchy display text size` sets it
-    // (12 by default). Portage is mostly text, so all of its type scales from it.
+    // (12 by default). Airlift is mostly text, so all of its type scales from it.
     Q_PROPERTY(int textSize READ textSize NOTIFY changed)
     // "desktop" to look as the Omarchy theme does, or "light" or "dark" when
     // the user has picked the other (D). Kept between runs.

@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Templates as T
 
-// A text field drawn with Portage's own corner. Qt Material's outline keeps
+// A text field drawn with Airlift's own corner. Qt Material's outline keeps
 // a fixed 4 px radius whatever its roundedScale, so it couldn't match the
 // dialogs and thumbnails. The label sits inside while the field is empty
 // and moves into a gap in the border once it has focus or text.

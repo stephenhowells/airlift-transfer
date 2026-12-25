@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#0A84FF"/>
+  <path transform="translate(32 32) scale(0.86) rotate(45) translate(-32 -31.25)" d="M32 9C34.2 9 35.5 11 35.5 14L35.5 26L54 36L54 40L35.5 35L35 46L41 50.5L41 53.5L32 51.5L23 53.5L23 50.5L29 46L28.5 35L10 40L10 36L28.5 26L28.5 14C28.5 11 29.8 9 32 9Z" fill="#fffdf4" stroke="#1d1d1f" stroke-width="2.9" stroke-linejoin="round"/>
+</svg>

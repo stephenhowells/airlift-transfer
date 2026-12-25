@@ -25,7 +25,7 @@ const QHash<QString, QColor> &fallbackColors() {
     return colors;
 }
 
-// Portage's own light surface, for a dark desktop theme shown light.
+// Airlift's own light surface, for a dark desktop theme shown light.
 const QHash<QString, QColor> &lightColors() {
     static const QHash<QString, QColor> colors{
         {"accent", QColor("#2f6bd8")},  {"background", QColor("#f7f6f3")}, {"foreground", QColor("#1d1d20")},
@@ -64,7 +64,7 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, 
       m_shellConfig(directory.isEmpty() ? QDir::homePath() + "/.config/omarchy/shell.toml"
                                         : directory + "/shell.toml"),
       m_settingsFile(directory.isEmpty()
-                         ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/portage-transfer/settings.ini"
+                         ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/airlift-transfer/settings.ini"
                          : directory + "/settings.ini") {
     const QString saved = QSettings(m_settingsFile, QSettings::IniFormat).value("appearance").toString();
     if (saved == "light" || saved == "dark")
@@ -291,7 +291,7 @@ void Theme::apply(bool force) {
     const bool light = m_appearance == "desktop" ? m_desktopLight : m_appearance == "light";
     QHash<QString, QColor> colors = m_desktopColors;
     if (light != m_desktopLight) {
-        // A desktop theme has one side only, so Portage's own palette stands in
+        // A desktop theme has one side only, so Airlift's own palette stands in
         // for the other, keeping the theme's accent where it still shows.
         colors = light ? lightColors() : fallbackColors();
         const QColor accent = m_desktopColors.value("accent");
@@ -316,7 +316,7 @@ void Theme::toggleAppearance() {
             settings.setValue("appearance", m_appearance);
         settings.sync();
     }
-    // Portage's settings are the user's alone, as its other files are.
+    // Airlift's settings are the user's alone, as its other files are.
     QFile::setPermissions(QFileInfo(m_settingsFile).absolutePath(), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     QFile::setPermissions(m_settingsFile, QFile::ReadOwner | QFile::WriteOwner);
     apply(true);

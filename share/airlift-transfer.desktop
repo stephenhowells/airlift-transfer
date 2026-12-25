@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Portage
+Name=Airlift
 Comment=Move files between your computer and your servers
-Exec=portage-transfer %U
-Icon=portage-transfer
+Exec=airlift-transfer %U
+Icon=airlift-transfer
 Terminal=false
 Categories=Network;FileTransfer;Utility;
-StartupWMClass=portage-transfer
+StartupWMClass=airlift-transfer

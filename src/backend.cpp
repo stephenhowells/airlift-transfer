@@ -20,11 +20,11 @@ constexpr int UndoMs = 8000;
 
 Backend::Backend(Folders folders, QObject *parent)
     : QObject(parent), m_folders(std::move(folders)),
-      m_local([] { return std::make_unique<LocalFileSystem>(); }, QStringLiteral("portage-local")) {
+      m_local([] { return std::make_unique<LocalFileSystem>(); }, QStringLiteral("airlift-local")) {
     if (m_folders.config.isEmpty())
-        m_folders.config = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/portage-transfer";
+        m_folders.config = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/airlift-transfer";
     if (m_folders.state.isEmpty())
-        m_folders.state = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + "/portage-transfer";
+        m_folders.state = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + "/airlift-transfer";
     if (m_folders.home.isEmpty())
         m_folders.home = QDir::homePath();
     opener = [](const QUrl &url) { return QDesktopServices::openUrl(url); };
@@ -409,7 +409,7 @@ void Backend::openArguments(const QStringList &arguments, const QString &directo
             emit openRequested(url.toLocalFile());
             return;
         }
-        emit notice(tr("Portage can't open %1 addresses yet.").arg(url.scheme()), true, {});
+        emit notice(tr("Airlift can't open %1 addresses yet.").arg(url.scheme()), true, {});
         return;
     }
 }

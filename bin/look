@@ -34,7 +34,7 @@ mkdir -p "$template/Documents/Empty folder"
 )
 (
     cd "$template/Projects"
-    mkdir -p portage paper dotfiles
+    mkdir -p airlift paper dotfiles
     printf 'x%.0s' {1..2000} > README.md
 )
 touch "$template/.bashrc" "$template/.profile"
@@ -61,20 +61,20 @@ shot() {
     local home="$work/home-$name"
     rm -rf "$home"
     cp -a "$template" "$home"
-    mkdir -p "$home/.local/state/portage-transfer" "$work/runtime-$name" "$home/Documents/Locked"
+    mkdir -p "$home/.local/state/airlift-transfer" "$work/runtime-$name" "$home/Documents/Locked"
     chmod 000 "$home/Documents/Locked"
     ln -s "$work/Many" "$home/Many"
     chmod 700 "$work/runtime-$name"
     if [[ -n $left ]]; then
         printf '{"left": "%s", "right": "%s"}\n' "$home/$left" "$home/$right" \
-            > "$home/.local/state/portage-transfer/state.json"
+            > "$home/.local/state/airlift-transfer/state.json"
     fi
     [[ -n $setup ]] && "$setup" "$home"
     HOME="$home" XDG_RUNTIME_DIR="$work/runtime-$name" XDG_CONFIG_HOME="$home/.config" \
         XDG_STATE_HOME="$home/.local/state" \
         QT_QPA_PLATFORM=offscreen OMARCHY_LOOK_SCREENSHOT="$out/$name.png" \
         OMARCHY_LOOK_SIZE="$size" OMARCHY_LOOK_KEYS="$keys" \
-        "$root/build/portage-transfer" 2>"$work/$name.log" || { cat "$work/$name.log" >&2; exit 1; }
+        "$root/build/airlift-transfer" 2>"$work/$name.log" || { cat "$work/$name.log" >&2; exit 1; }
     chmod -R u+rwx "$home"
     rm -rf "$home"
     echo "$out/$name.png"

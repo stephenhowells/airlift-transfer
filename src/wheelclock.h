@@ -21,9 +21,9 @@ public:
     Q_INVOKABLE double last() const { return double(m_last); }
 
     // Every wheel and touchpad event as it arrives, for telling how a
-    // compositor reports them: QT_LOGGING_RULES="portage.scroll=true".
+    // compositor reports them: QT_LOGGING_RULES="airlift.scroll=true".
     static const QLoggingCategory &log() {
-        static const QLoggingCategory category("portage.scroll", QtWarningMsg);
+        static const QLoggingCategory category("airlift.scroll", QtWarningMsg);
         return category;
     }
 
