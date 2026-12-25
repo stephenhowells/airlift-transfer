@@ -8,11 +8,13 @@
 
 QString Server::address(const QString &at) const {
     QUrl url;
-    url.setScheme(QStringLiteral("sftp"));
+    // ftps:// is implicit TLS, as curl and other clients read it; explicit
+    // TLS has no scheme of its own, and an ftp:// address opens with it.
+    url.setScheme(protocol != Ftp ? QStringLiteral("sftp") : tls == ImplicitTls ? QStringLiteral("ftps") : QStringLiteral("ftp"));
     url.setHost(host);
     if (!user.isEmpty())
         url.setUserName(user);
-    if (port > 0 && port != 22)
+    if (port > 0 && port != defaultPort())
         url.setPort(port);
     url.setPath(at.isEmpty() ? QStringLiteral("/") : at);
     return QString::fromUtf8(url.toEncoded());
@@ -34,6 +36,7 @@ QString Server::protocolName() const {
     switch (protocol) {
     case S3: return QStringLiteral("S3");
     case R2: return QStringLiteral("R2");
+    case Ftp: return tls == NoTls ? QStringLiteral("FTP") : QStringLiteral("FTPS");
     default: return QStringLiteral("SFTP");
     }
 }
@@ -79,7 +82,8 @@ bool takeApartR2(const QString &typed, QString &account, QString &jurisdiction, 
 
 QJsonObject Server::toJson() const {
     static const char *signIns[] = {"automatic", "keyFile", "password"};
-    static const char *protocols[] = {"sftp", "s3", "r2"};
+    static const char *protocols[] = {"sftp", "s3", "r2", "ftp"};
+    static const char *tlsModes[] = {"explicit", "implicit", "none"};
     QJsonObject object{{"id", id}, {"name", name}, {"protocol", protocols[protocol]}};
     if (!folder.isEmpty())
         object.insert("folder", folder);
@@ -103,7 +107,15 @@ QJsonObject Server::toJson() const {
         return object;
     }
     object.insert("host", host);
-    object.insert("signIn", signIns[signIn]);
+    if (protocol == Ftp) {
+        object.insert("tls", tlsModes[tls]);
+        if (!pin.isEmpty()) {
+            object.insert("pin", pin);
+            object.insert("pinFingerprint", pinFingerprint);
+        }
+    } else {
+        object.insert("signIn", signIns[signIn]);
+    }
     if (port > 0)
         object.insert("port", port);
     if (!user.isEmpty())
@@ -130,7 +142,14 @@ Server Server::fromJson(const QJsonObject &object) {
     server.keyFile = object.value("keyFile").toString();
     server.path = object.value("path").toString();
     const QString protocol = object.value("protocol").toString();
-    server.protocol = protocol == QLatin1String("s3") ? S3 : protocol == QLatin1String("r2") ? R2 : Sftp;
+    server.protocol = protocol == QLatin1String("s3")    ? S3
+                    : protocol == QLatin1String("r2")  ? R2
+                    : protocol == QLatin1String("ftp") ? Ftp
+                                                       : Sftp;
+    const QString tls = object.value("tls").toString();
+    server.tls = tls == QLatin1String("implicit") ? ImplicitTls : tls == QLatin1String("none") ? NoTls : ExplicitTls;
+    server.pin = object.value("pin").toString();
+    server.pinFingerprint = object.value("pinFingerprint").toString();
     server.accessKey = object.value("accessKey").toString();
     server.region = object.value("region").toString();
     server.bucket = object.value("bucket").toString();
@@ -163,10 +182,12 @@ QString Server::problem() const {
     if (storage())
         return {};
     if (host.trimmed().isEmpty())
-        return tr("Type the server's address, or a host from your SSH config.");
+        return protocol == Ftp ? tr("Type the server's address.") : tr("Type the server's address, or a host from your SSH config.");
     if (host.contains(QRegularExpression(QStringLiteral("[\\s/@]"))))
         return tr("Type just the address, such as example.com, without a user name or path.");
-    if (signIn == KeyFile && keyFile.trimmed().isEmpty())
+    if (protocol == Ftp && (user + host + path).contains(QRegularExpression(QStringLiteral("[\\r\\n\\x{0}]"))))
+        return tr("Line breaks can't be sent to an FTP server. Remove them.");
+    if (protocol == Sftp && signIn == KeyFile && keyFile.trimmed().isEmpty())
         return tr("Choose the key file to sign in with.");
     if (!path.isEmpty() && !path.startsWith('/'))
         return tr("Type the folder to start in as a full path, starting with /.");

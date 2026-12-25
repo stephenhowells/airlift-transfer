@@ -13,7 +13,13 @@ mkdir -p "$out"
 work="$(mktemp -d)"
 sshd_pid=""
 fake_pid=""
-trap '[[ -n $sshd_pid ]] && kill "$sshd_pid" 2>/dev/null; [[ -n $fake_pid ]] && kill "$fake_pid" 2>/dev/null; chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
+ftp_pids=()
+trap '[[ -n $sshd_pid ]] && kill "$sshd_pid" 2>/dev/null; [[ -n $fake_pid ]] && kill "$fake_pid" 2>/dev/null; for p in "${ftp_pids[@]}"; do kill "$p" 2>/dev/null; done; chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
+
+# The fakes serve until their stdin ends: this FIFO, which only this script
+# holds open for writing, so they stop whenever it does.
+mkfifo "$work/keep"
+exec {keep}<>"$work/keep"
 
 # Everything the panes show lives in one template home.
 template="$work/template"
@@ -103,7 +109,7 @@ cat > "$work/s3.json" <<'CONFIG'
                  {"accessKey": "AKIALOOKSCOPED000001", "secretKey": "scopedsecret", "buckets": ["archive"], "listBuckets": false}],
  "buckets": {"media": {}, "archive": {}}}
 CONFIG
-python3 -I "$root/tests/fakes3.py" "$work/s3.json" < <(sleep 1000000) > "$work/s3.port" &
+python3 -I "$root/tests/fakes3.py" "$work/s3.json" < "$work/keep" {keep}>&- > "$work/s3.port" &
 fake_pid=$!
 for _ in $(seq 100); do
     [[ -s $work/s3.port ]] && break
@@ -125,6 +131,68 @@ seed media "Quarterly report – final.pdf" 1823406
 seed media "readme.txt" 1302
 seed media "café menu.txt" 812
 seed archive "2025/ledger.csv" 99000
+
+# The FTP shots talk to tests/fakeftp.py: one with explicit TLS and a
+# self-signed certificate, one with no TLS at all, both serving ana's home.
+ftproot="$work/ftproot"
+mkdir -p "$ftproot/home/ana"/{public_html/images,backups,incoming}
+(
+    cd "$ftproot/home/ana"
+    head -c 18342 /dev/zero > public_html/index.html
+    head -c 2210 /dev/zero > public_html/.htaccess
+    head -c 734003 /dev/zero > public_html/images/hero.jpg
+    head -c 91234567 /dev/zero > backups/site-2026-12-24.tar.gz
+    head -c 1302 /dev/zero > "read me.txt"
+    head -c 812 /dev/zero > "café menu.pdf"
+    ln -s public_html www
+    touch -h -d '2026-12-23 14:05' ./* public_html/*
+)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/ftp-key.pem" -out "$work/ftp-cert.pem" \
+    -days 30 -subj /CN=files.lindqvist.se 2>/dev/null
+ftp_pin="sha256//$(openssl x509 -pubkey -noout -in "$work/ftp-cert.pem" | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)"
+ftp_fingerprint="$(openssl x509 -in "$work/ftp-cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
+start_ftp() {
+    local tls="$1" out="$work/ftp-$1.port"
+    printf '{"root": "%s", "home": "/home/ana", "users": [{"user": "ana", "password": "lookpass"}], "tls": "%s", "cert": "%s", "key": "%s"}\n' \
+        "$ftproot" "$tls" "$work/ftp-cert.pem" "$work/ftp-key.pem" > "$work/ftp-$tls.json"
+    python3 -I "$root/tests/fakeftp.py" "$work/ftp-$tls.json" < "$work/keep" {keep}>&- > "$out" &
+    ftp_pids+=($!)
+    for _ in $(seq 100); do
+        [[ -s $out ]] && break
+        sleep 0.05
+    done
+}
+start_ftp explicit
+start_ftp none
+ftps_port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ftp"])' "$work/ftp-explicit.port")"
+ftp_port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ftp"])' "$work/ftp-none.port")"
+
+# FTP servers beside an SFTP one: "files" with its certificate trusted (or,
+# for `ftp_new_certificate`, not yet), "old box" with no encryption, and
+# "mail" set to require TLS from a server that offers none.
+with_ftp() {
+    local home="$1" open="${2:-files}" pin="${3-$ftp_pin}" trusted=""
+    [[ -n $pin ]] && trusted=", \"pin\": \"$pin\", \"pinFingerprint\": \"$ftp_fingerprint\""
+    mkdir -p "$home/.config/airlift-transfer"
+    cat > "$home/.config/airlift-transfer/config.json" <<CONFIG
+{"servers": [
+  {"id": "web-01", "name": "web-01", "protocol": "sftp", "host": "127.0.0.1", "port": $port, "user": "$(id -un)", "signIn": "automatic", "path": "$srv"},
+  {"id": "files", "name": "files", "protocol": "ftp", "host": "127.0.0.1", "port": $ftps_port, "user": "ana", "tls": "explicit"$trusted},
+  {"id": "oldbox", "name": "old box", "folder": "Clients", "protocol": "ftp", "host": "127.0.0.1", "port": $ftp_port, "user": "ana", "tls": "none"},
+  {"id": "mail", "name": "mail", "folder": "Clients", "protocol": "ftp", "host": "127.0.0.1", "port": $ftp_port, "user": "ana", "tls": "explicit"}
+]}
+CONFIG
+    printf '{"server:files:password": "lookpass", "server:oldbox:password": "lookpass", "server:mail:password": "lookpass"}\n' \
+        > "$home/look-secrets.json"
+    printf '{"left": "", "leftSource": "%s", "right": "%s"}\n' "$open" "$home/Downloads" \
+        > "$home/.local/state/airlift-transfer/state.json"
+}
+ftp_plain() { with_ftp "$1" oldbox; }
+ftp_refused() { with_ftp "$1" mail; }
+ftp_new_certificate() {
+    with_ftp "$1" files ""
+    printf '{}\n' > "$1/look-secrets.json"
+}
 
 # Servers of each kind, the S3 one showing Media's bucket on the left.
 with_buckets() {
@@ -312,3 +380,10 @@ shot new-s3 1280x800 "N Shift+Tab Shift+Tab Space" "" "" with_buckets
 shot new-r2 1280x800 "N Shift+Tab Space" "" "" with_buckets
 shot link-lifetime 1280x800 "End C" "" "" with_buckets
 shot rename-folder 1280x800 "J J F2 Ctrl+A p i c t u r e s Return" "" "" with_buckets
+shot ftp 1280x800 "J J" "" "" with_ftp
+shot ftp-plain 1280x800 "J J" "" "" ftp_plain
+shot ftp-refused 1280x800 "" "" "" ftp_refused
+shot ftp-certificate 1280x800 "" "" "" ftp_new_certificate
+shot new-ftp 1280x800 "N Shift+Tab Shift+Tab Shift+Tab Space f i l e s . l i n d q v i s t . s e" "" "" with_ftp
+shot new-ftp-plain 1280x800 "N Shift+Tab Shift+Tab Shift+Tab Space Tab Tab Tab Tab Tab Space Tab" "" "" with_ftp
+shot edit-ftp 1280x800 "O Down Down Down Return" "" "" with_ftp

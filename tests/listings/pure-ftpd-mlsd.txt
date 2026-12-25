@@ -1,0 +1,18 @@
+type=file;size=5300112;modify=20261224091233;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102383; IMG 2026-12-24 18.30.15.jpg
+type=file;size=4831838208;modify=20261224091233;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102389; big.iso
+type=file;size=2048;modify=20240309101112;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g10239a; old.tar.gz
+type=OS.unix=slink:;size=7;modify=20261224091233;UNIX.mode=0777;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102394; broken-link
+type=dir;sizd=4096;modify=20261224091233;UNIX.mode=0755;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g10237c; مشاريع
+type=cdir;sizd=4096;modify=20261225201013;UNIX.mode=0755;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102374; .
+type=file;size=120;modify=20261224091233;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102388; .env
+type=file;size=812;modify=20261224091233;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102385; 東京の写真リスト.txt
+type=dir;sizd=4096;modify=20261224091233;UNIX.mode=0755;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g10237a; 写真
+type=pdir;sizd=4096;modify=20261225201013;UNIX.mode=0755;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102373; ..
+type=file;size=0;modify=20261224091233;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g10237f; empty.txt
+type=OS.unix=slink:;size=19;modify=20261224091233;UNIX.mode=0777;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102391; current
+type=file;size=7;modify=20261224091233;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g10238f; name -> arrow.txt
+type=dir;sizd=4096;modify=20261224091233;UNIX.mode=0700;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102379; A folder with spaces
+type=file;size=10;modify=20261224091233;UNIX.mode=0755;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102397; deploy.sh
+type=file;size=99;modify=20261224091233;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g10238d;   leading spaces.txt
+type=dir;sizd=4096;modify=20261224091233;UNIX.mode=0755;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g102376; releases
+type=file;size=18342;modify=20261225080000;UNIX.mode=0644;UNIX.uid=1001;UNIX.gid=1001;unique=fe00g10237d; index.html

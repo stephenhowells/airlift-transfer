@@ -69,11 +69,14 @@ Journal::Journal(const QString &path, QObject *parent) : QObject(parent) {
 }
 
 Journal::~Journal() {
-    flush();
-    post([this](sqlite3 *db) {
+    // Waited for: quit() can stop the thread before a queued close runs.
+    QSemaphore closed;
+    post([this, &closed](sqlite3 *db) {
         sqlite3_close(db);
         m_db = nullptr;
+        closed.release();
     });
+    closed.acquire();
     m_thread.quit();
     m_thread.wait();
 }

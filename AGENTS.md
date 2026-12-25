@@ -12,7 +12,9 @@ bin/test                  # build, then run the Qt tests offscreen (ctest); bin/
 build/airlift_tests windowFitsANarrowTile   # one test function
 build/airlift_sftp_tests readsTheSshConfig  # one SFTP test, against a real sshd
 build/airlift_s3_tests showsEveryKeyAsAName  # one S3 test, against tests/fakes3.py
+build/airlift_ftp_tests neverSendsThePasswordWithoutTls  # one FTP test, against tests/fakeftp.py
 python3 tests/fakes3.py --self-test           # the fake's own check against AWS's signature examples
+python3 -I tests/fakeftp.py --self-test       # the FTP fake's own check, with Python's ftplib
 bin/look                  # the phase screenshots into design/screenshots/ (see Looking)
 cmake --install build --prefix ~/.local    # into the launcher, before it is packaged
 ```
@@ -28,6 +30,7 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 - `tests/sftp_tests.cpp` covers `SftpFileSystem` against a real sshd (`tests/sshd.h`, needs `/usr/sbin/sshd`) and, for passwords and two-step codes, an in-process libssh server (`tests/fakesshserver.h`).
 - Transfers: `transfer.cpp` sends one file (`runTransfer`), scans a folder (`runScan`) and owns the `TransferSlot` threads; `transferengine.cpp` is the queue the strip and panel show; `journal.cpp` keeps unfinished transfers in SQLite. Each `FileSystem` owns its safe writes through `openWrite`/`openRead` streams.
 - S3 and R2: `sigv4.cpp` signs (tested on AWS's published examples), `httpclient.cpp` wraps a curl multi handle, `s3filesystem.cpp` is the file system, its streams and its key-to-name mapping. `tests/s3_tests.cpp` runs it against `tests/fakes3.py` (started by `FakeS3` in `tests/fakes3.h`), a fake S3/R2 that checks every signature itself and injects faults through `/__fake/faults`.
+- FTP and FTPS: `ftplisting.cpp` reads MLSD and Unix/DOS LIST lines (tested on real vsftpd, ProFTPD and Pure-FTPd captures in `tests/listings/`, whose README has the script that made them), `ftpfilesystem.cpp` is the file system and its streams, one curl easy handle per request on one multi handle. `tests/ftp_tests.cpp` runs it against `tests/fakeftp.py` (started by `FakeFtp` in `tests/fakeftp.h`), a scripted FTP/FTPS server that logs every command with whether it arrived encrypted and misbehaves through `/__fake/faults`.
 - `tests/delay_proxy.py` adds a round trip for the throughput benchmark (`AIRLIFT_BENCH=1 AIRLIFT_BENCH_DELAY_MS=20 build/airlift_sftp_tests sendsAsFastAsOpenSsh`).
 
 ## Conventions
@@ -60,11 +63,13 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 
 **Tests** follow Paper: Qt Test, in-process fakes, the real `Main.qml` loaded offscreen through the `Window` helper, temp directories for the theme, language, config, state and trash, and no network beyond loopback. Never touch the real home folder, trash, keyring or `~/.ssh`: tests set `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` to temp folders, and the `Window` helper gives `Backend` a temp `sshDir`, no agent, and a `MemorySecretStore`.
 
+**Plain text.** FTP requires TLS unless the person chose None for that server, and curl must never fall back on its own (`CURLUSESSL_ALL`). `neverSendsThePasswordWithoutTls` reads the fake's log to prove no USER or PASS reached a server that refused TLS; keep it, and keep it failing when `CURLUSESSL_TRY` is put in. A name with CR, LF or NUL never reaches an FTP command (`FtpFileSystem::sendable`).
+
 **Secrets.** Passwords, passphrases, S3 secret keys and session tokens go only to the `SecretStore` (the Secret Service, or memory when none runs), and only after the server accepts them. They never reach settings, `FsError` text, logs or a copied address; libssh logging stays off. `aTypedPasswordIsNeverRepeated`, `aServerPasswordGoesOnlyToTheKeyring`, `aBucketIsKeptAcrossARestart` and `secretsNeverShowInErrorsOrLogs` check this. Check current docs before relying on any S3, R2 or libcurl behaviour, never memory. Name test functions as sentences of behaviour (`aLateListingIsDropped`).
 
 ## Looking
 
-Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_KEYS` and `OMARCHY_LOOK_DELAY_MS` support. `bin/look` starts a throwaway sshd on a loopback port for the server shots, builds a fixture home (folders with long, non-Latin and hostile names, an empty folder, an unreadable folder, two Omarchy themes, a large text size) and captures each phase's screenshots into `design/screenshots/`. The bucket shots run `tests/fakes3.py` too, and hand the app their secrets through `OMARCHY_LOOK_SECRETS` (a JSON file of keyring accounts, read only in look mode). The transfer shots send sparse files of several gigabytes, which read at once but are written in full, so the copy is still moving when the window is saved. Open every image and criticise it against the brief's section 4 before reporting; fix alignment, truncation and contrast.
+Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_KEYS` and `OMARCHY_LOOK_DELAY_MS` support. `bin/look` starts a throwaway sshd on a loopback port for the server shots, builds a fixture home (folders with long, non-Latin and hostile names, an empty folder, an unreadable folder, two Omarchy themes, a large text size) and captures each phase's screenshots into `design/screenshots/`. The bucket shots run `tests/fakes3.py` too, the FTP shots two `tests/fakeftp.py` (one with TLS, one without), and hand the app their secrets through `OMARCHY_LOOK_SECRETS` (a JSON file of keyring accounts, read only in look mode). The transfer shots send sparse files of several gigabytes, which read at once but are written in full, so the copy is still moving when the window is saved. Open every image and criticise it against the brief's section 4 before reporting; fix alignment, truncation and contrast.
 
 ## Pitfalls
 
@@ -105,3 +110,15 @@ Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_
 - `QList<QPair<…>>::append({a, b})` with two string literals is ambiguous; use `qMakePair(QByteArray(…), QByteArray(…))`. `FileEntry{…}` aggregate initialisers warn under `-Wextra`; build one with `entryOf` in `s3filesystem.cpp`.
 - A secret saved by the form reaches the keyring on the secrets thread; `QueuedSecretStore` answers lookups from what is still on its way, or a connection opened at once asks again.
 - A `Dialog` answered while its open transition runs stays open; `SignInDialog` closes itself in `onOpened` when no question is left.
+- curl closes a connection after any QUOTE command fails, so the next request signs in again. `FtpFileSystem::quote` sends every command with curl's `*` prefix (failure allowed) and judges the replies itself; a refusal such as the MLST that finds a name free then costs nothing.
+- FTP replies are matched to commands through curl's debug callback (`CURLOPT_VERBOSE` plus `CURLOPT_DEBUGFUNCTION`), which shows each command sent and each line received. The header callback can't say which command a line answers.
+- Airlift uses PASV, not EPSV: when a command fails while an EPSV data connection is still opening, curl falls back to PASV after the request has ended, and the 227 is then read as the next request's reply. A server that closes its passive port on a refused command makes the same race reset the data connection's TLS handshake before the refusal is read; real vsftpd keeps the port open, and so does the fake.
+- curl reports a 421 greeting (too many connections) as `CURLE_OPERATION_TIMEDOUT`; `FtpFileSystem::failure` reads the reply code first.
+- A certificate is read with verification off and a pin that can't match (`NoKey`), which curl checks right after the handshake: the probe gets `CURLE_SSL_PINNEDPUBKEYNOTMATCH` with `CURLINFO_CERTINFO` filled in, and has sent nothing over TLS. With verification on, the same probe tells a trusted certificate (pin mismatch) from an untrusted one (`CURLE_PEER_FAILED_VERIFICATION`).
+- An FTP upload has no acknowledgement until it ends, so `FtpWriteStream::flush` reports what the previous flush had sent (two seconds or 64 MiB earlier). Carrying on sends `REST n` (as `CURLOPT_PREQUOTE`, right before STOR) and writes from the checkpoint over what followed it; `CURLOPT_RESUME_FROM` would seek curl's own input instead.
+- An upload-only FTP folder refuses listing, RNFR and DELE, so a partial could be neither renamed nor removed. `stat` learns such a folder from its SIZE fallback, and `openWrite` then writes there directly.
+- `FileSystem::interrupt` may arrive while nothing runs (a cancelled request still waiting on the Prompter). `FtpFileSystem` counts interrupts and a `drive` reacts only to one that comes while it runs.
+- `SignInDialog` reopens in `onClosed` when a question is waiting: FTP asks for the password milliseconds after a certificate is trusted, while the dialog is still fading out, and `open()` then doesn't take.
+- A form row whose text can be long (a fingerprint, a warning) needs `Layout.preferredWidth: 1` with `fillWidth`, or its implicit width widens the whole dialog.
+- `QFile::setFileTime` needs an open file; on a closed one it fails quietly.
+- `bin/look` feeds the fakes' stdin from a FIFO only it holds open, so they stop when it does; a `<(sleep …)` keep-alive outlived every run and held a piped stdout open.

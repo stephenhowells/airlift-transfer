@@ -3,6 +3,7 @@
 #include <QPointer>
 #include <QUuid>
 
+#include "ftpfilesystem.h"
 #include "s3filesystem.h"
 
 ServerLibrary::ServerLibrary(SshSettings settings, std::shared_ptr<SecretStore> secrets, QObject *parent)
@@ -30,7 +31,8 @@ const Server *ServerLibrary::find(const QString &id) const {
 QString ServerLibrary::visitorFor(const Server &wanted) {
     for (const QList<Server> *list : {&m_servers, &m_visitors})
         for (const Server &server : *list)
-            if (server.host == wanted.host && (wanted.user.isEmpty() || server.user == wanted.user)
+            if (server.protocol == wanted.protocol && (server.protocol != Server::Ftp || server.tls == wanted.tls)
+                && server.host == wanted.host && (wanted.user.isEmpty() || server.user == wanted.user)
                 && (wanted.port == 0 || server.port == wanted.port))
                 return server.id;
     Server visitor = wanted;
@@ -47,17 +49,27 @@ Connection::Factory ServerLibrary::factory(const QString &id) const {
     const SshSettings settings = m_settings;
     Prompter *prompter = const_cast<Prompter *>(&m_prompter);
     SecretStore *secrets = m_secrets.get();
-    if (copy.storage()) {
-        // What a session learns (a bucket's region, the bucket a scoped key
-        // was given) is kept on the window's thread, without a reconnect.
-        QPointer<ServerLibrary> self = const_cast<ServerLibrary *>(this);
-        const QString id = copy.id;
-        const auto keep = [self, id](std::function<void(Server &)> change) {
-            QMetaObject::invokeMethod(self.data(), [self, id, change] {
-                if (self)
-                    self->remember(id, change);
-            }, Qt::QueuedConnection);
+    // What a session learns (a bucket's region, the bucket a scoped key was
+    // given, a certificate trusted) is kept on the window's thread, without
+    // a reconnect.
+    QPointer<ServerLibrary> self = const_cast<ServerLibrary *>(this);
+    const auto keep = [self, id = copy.id](std::function<void(Server &)> change) {
+        QMetaObject::invokeMethod(self.data(), [self, id, change] {
+            if (self)
+                self->remember(id, change);
+        }, Qt::QueuedConnection);
+    };
+    if (copy.protocol == Server::Ftp) {
+        FtpFileSystem::Hooks hooks;
+        hooks.certificateTrusted = [keep](const QString &pin, const QString &fingerprint) {
+            keep([pin, fingerprint](Server &server) {
+                server.pin = pin;
+                server.pinFingerprint = fingerprint;
+            });
         };
+        return [copy, prompter, secrets, hooks] { return std::make_unique<FtpFileSystem>(copy, prompter, secrets, hooks); };
+    }
+    if (copy.storage()) {
         S3FileSystem::Hooks hooks;
         hooks.regionFound = [keep](const QString &bucket, const QString &region) {
             keep([bucket, region](Server &server) { server.regions.insert(bucket, region); });

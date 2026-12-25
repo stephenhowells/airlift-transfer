@@ -29,6 +29,7 @@
 #include "singleinstance.h"
 #include "sshd.h"
 #include "fakes3.h"
+#include "fakeftp.h"
 #include "swipegesture.h"
 #include "theme.h"
 #include "transfer.h"
@@ -1225,6 +1226,121 @@ private slots:
         QTRY_COMPARE(left->model()->find("pictures") >= 0, true);
         QCOMPARE(left->model()->find("photos"), -1);
         QCOMPARE(fake.objects("media").value("pictures/b.jpg").value("size").toInt(), 1);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // An FTP server from the form: the certificate is asked about first,
+    // then the password; the pane says FTPS. A plain one says it isn't
+    // encrypted, in the form and in the pane, and ftp:// opens with TLS.
+    void windowAddsAnFtpServer() {
+        QTemporaryDir site;
+        QDir().mkpath(site.filePath("root/home/ana/www"));
+        write(site.filePath("root/home/ana/notes.md"), "notes\n");
+        const QJsonObject users{{"user", "ana"}, {"password", "s3cret"}};
+        FakeFtp fake({{"root", site.filePath("root")}, {"home", "/home/ana"}, {"users", QJsonArray{users}}, {"tls", "explicit"}},
+                     QFINDTESTDATA("fakeftp.py"));
+        QVERIFY(fake.running());
+
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left();
+        QTRY_COMPARE(left->model()->rowCount(), 3);
+
+        auto *form = w.popup("serverDialog");
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(form->property("visible").toBool());
+        form->setProperty("protocol", 3);
+        QTRY_VERIFY(form->findChild<QQuickItem *>("serverHost")->hasActiveFocus());
+        typeText(window, "127.0.0.1");
+        form->findChild<QObject *>("serverPort")->setProperty("text", QString::number(fake.port()));
+        form->findChild<QObject *>("serverUser")->setProperty("text", "ana");
+        form->findChild<QObject *>("serverName")->setProperty("text", "files");
+        QVERIFY(!form->findChild<QQuickItem *>("notEncryptedWarning")->isVisible());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!form->property("visible").toBool());
+        const QString id = w.backend->servers().first().toMap().value("id").toString();
+        QCOMPARE(w.backend->servers().first().toMap().value("detail").toString(), QString("ana@127.0.0.1 · FTPS"));
+
+        auto *signIn = w.popup("signIn");
+        QTRY_VERIFY(signIn->property("visible").toBool());
+        QCOMPARE(signIn->property("title").toString(), QString("Trust files's certificate?"));
+        const QString fingerprint = FakeFtp::fingerprint(fake.certificate());
+        QCOMPARE(signIn->findChild<QObject *>("fingerprint")->property("text").toString(),
+                 "SHA-256\n" + fingerprint.left(48) + "\n" + fingerprint.mid(48));
+        QVERIFY(fake.commands("USER").isEmpty());
+        QTest::keyClick(window, Qt::Key_Return);
+        // Then the password, asked once the connection is known to be private:
+        // the dialog, still closing from the first question, opens again.
+        QTRY_VERIFY(signIn->property("opened").toBool() && signIn->property("title").toString() == "Sign in to files");
+        typeText(window, "s3cret");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(left->path(), QString("/home/ana"));
+        QTRY_COMPARE(left->model()->rowCount(), 2);
+        QCOMPARE(left->protocol(), QString("FTPS"));
+        QVERIFY(fake.commands("PASS").first()["tls"].toBool());
+        QTRY_COMPARE(w.backend->serverForm(id).value("pinFingerprint").toString(), fingerprint);
+
+        // Plain FTP, when chosen: the form warns, and the pane says so.
+        FakeFtp plain({{"root", site.filePath("root")}, {"home", "/home/ana"}, {"users", QJsonArray{users}}, {"tls", "none"}},
+                      QFINDTESTDATA("fakeftp.py"));
+        QTRY_VERIFY(!signIn->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(form->property("visible").toBool());
+        form->setProperty("protocol", 3);
+        form->setProperty("tls", 2);
+        QTRY_VERIFY(form->findChild<QQuickItem *>("notEncryptedWarning")->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!form->property("visible").toBool());
+        const QString plainId = w.backend
+                                    ->saveServer({{"protocol", 3}, {"host", "127.0.0.1"}, {"port", QString::number(plain.port())},
+                                                  {"user", "ana"}, {"password", "s3cret"}, {"tls", 2}, {"name", "old box"}})
+                                    .value("id")
+                                    .toString();
+        QVERIFY(!plainId.isEmpty());
+        Pane *right = w.backend->right();
+        w.backend->openServer(1, plainId);
+        QTRY_COMPARE(right->path(), QString("/home/ana"));
+        QCOMPARE(right->protocol(), QString("FTP  ·  Not encrypted"));
+        // A visible footer, in the visual tree, that ends with it.
+        std::function<bool(QQuickItem *, const QString &)> footerSays = [&](QQuickItem *from, const QString &text) {
+            for (QQuickItem *child : from->childItems())
+                if ((child->objectName() == "footerText" && child->isVisible() && child->property("text").toString().endsWith(text))
+                    || footerSays(child, text))
+                    return true;
+            return false;
+        };
+        QTRY_VERIFY(footerSays(window->contentItem(), "2 items  ·  FTP  ·  Not encrypted"));
+
+        // Kept across a restart: the encryption and the trusted key in the
+        // settings, the password only in the keyring.
+        QFile config(dir.filePath(".config/airlift-transfer/config.json"));
+        QVERIFY(config.open(QIODevice::ReadOnly));
+        const QByteArray saved = config.readAll();
+        QVERIFY(!saved.contains("s3cret"));
+        QHash<QString, Server> kept;
+        for (const QJsonValue &value : QJsonDocument::fromJson(saved).object().value("servers").toArray())
+            kept.insert(value["id"].toString(), Server::fromJson(value.toObject()));
+        QCOMPARE(kept.value(id).tls, Server::ExplicitTls);
+        QVERIFY(kept.value(id).pin.startsWith("sha256//"));
+        QCOMPARE(kept.value(id).pinFingerprint, fingerprint);
+        QCOMPARE(kept.value(plainId).tls, Server::NoTls);
+        QVERIFY(kept.value(plainId).pin.isEmpty());
+
+        // An ftp:// address opens with TLS required; ftps:// with implicit TLS.
+        QSignalSpy opened(w.backend.get(), &Backend::serverOpenRequested);
+        w.backend->openArguments({"ftp://bob@files.example.test/pub"}, dir.path());
+        w.backend->openArguments({"ftps://files.example.test:990/"}, dir.path());
+        QCOMPARE(opened.size(), 2);
+        const QVariantMap explicitForm = w.backend->serverForm(opened[0][0].toString());
+        QCOMPARE(explicitForm.value("protocol").toInt(), 3);
+        QCOMPARE(explicitForm.value("tls").toInt(), 0);
+        QCOMPARE(opened[0][1].toString(), QString("/pub"));
+        const QVariantMap implicitForm = w.backend->serverForm(opened[1][0].toString());
+        QCOMPARE(implicitForm.value("tls").toInt(), 1);
+        QCOMPARE(implicitForm.value("port").toString(), QString());
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 

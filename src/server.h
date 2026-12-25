@@ -11,7 +11,10 @@ struct Server {
     Q_DECLARE_TR_FUNCTIONS(Server)
 
 public:
-    enum Protocol { Sftp, S3, R2 };
+    enum Protocol { Sftp, S3, R2, Ftp };
+    // FTP's encryption: AUTH TLS on the usual port, required (the default);
+    // TLS from the first byte, on port 990; or none, only when chosen.
+    enum FtpTls { ExplicitTls, ImplicitTls, NoTls };
     enum SignIn {
         // The SSH agent and the usual keys, as `ssh` tries them, then a
         // password if the server asks for one.
@@ -25,11 +28,12 @@ public:
     QString name;
     // A heading the sidebar groups it under; empty for none.
     QString folder;
-    // An address, or a Host alias from ~/.ssh/config.
+    // An address, or (SFTP) a Host alias from ~/.ssh/config.
     QString host;
-    // 0 for ~/.ssh/config's, or 22.
+    // 0 for the usual: ~/.ssh/config's or 22; FTP's 21, or 990 implicit.
     int port = 0;
-    // Empty for ~/.ssh/config's, or this computer's user name.
+    // Empty for ~/.ssh/config's, or this computer's user name; FTP's
+    // anonymous.
     QString user;
     SignIn signIn = Automatic;
     QString keyFile;
@@ -38,6 +42,14 @@ public:
     // Sessions transfers may open at once, besides browsing; servers limit
     // them, and fewer are used if one is refused.
     int transfers = 3;
+
+    // FTP. The password lives in the keyring, under passwordAccount().
+    FtpTls tls = ExplicitTls;
+    // A certificate no authority vouches for, trusted when it was shown:
+    // its public key as curl pins it ("sha256//<base64>"), and the
+    // certificate's SHA-256 fingerprint, as the form shows it.
+    QString pin;
+    QString pinFingerprint;
 
     // S3 and R2. The secret access key and any session token live in the
     // keyring, under secretAccount() and tokenAccount().
@@ -60,13 +72,17 @@ public:
     QHash<QString, QString> regions;
 
     bool storage() const { return protocol == S3 || protocol == R2; }
+    // Plain FTP, which sends the password and every file as they are.
+    bool encrypted() const { return protocol != Ftp || tls != NoTls; }
+    // The port connected to when none is set.
+    int defaultPort() const { return protocol != Ftp ? 22 : tls == ImplicitTls ? 990 : 21; }
     QString label() const;
     // The protocol as the pane's footer names it.
     QString protocolName() const;
     QString passwordAccount() const { return QStringLiteral("server:") + id + QStringLiteral(":password"); }
     QString secretAccount() const { return QStringLiteral("server:") + id + QStringLiteral(":secret"); }
     QString tokenAccount() const { return QStringLiteral("server:") + id + QStringLiteral(":token"); }
-    // sftp://user@host:port, with no password, ever.
+    // sftp://user@host:port (ftp:// or ftps://), with no password, ever.
     QString address(const QString &path = {}) const;
     // Where S3 requests go: R2's built from the account and jurisdiction,
     // a compatible service's as typed, or empty for Amazon S3.

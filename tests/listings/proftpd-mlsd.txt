@@ -1,0 +1,17 @@
+modify=20261224091233;perm=adfrw;size=5300112;type=file;unique=FE00U102383;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser; IMG 2026-12-24 18.30.15.jpg
+modify=20261224091233;perm=adfrw;size=4831838208;type=file;unique=FE00U102389;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser; big.iso
+modify=20240309101112;perm=adfrw;size=2048;type=file;unique=FE00U10239A;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser; old.tar.gz
+modify=20261224091233;perm=flcdmpe;type=dir;unique=FE00U10237C;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0755;UNIX.owner=1001;UNIX.ownername=ftpuser; مشاريع
+modify=20261225201013;perm=flcdmpe;type=cdir;unique=FE00U102374;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0755;UNIX.owner=1001;UNIX.ownername=ftpuser; .
+modify=20261224091233;perm=adfrw;size=120;type=file;unique=FE00U102388;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser; .env
+modify=20261224091233;perm=adfrw;size=812;type=file;unique=FE00U102385;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser; 東京の写真リスト.txt
+modify=20261224091233;perm=flcdmpe;type=dir;unique=FE00U10237A;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0755;UNIX.owner=1001;UNIX.ownername=ftpuser; 写真
+modify=20261225201013;perm=flcdmpe;type=pdir;unique=FE00U102373;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0755;UNIX.owner=1001;UNIX.ownername=ftpuser; ..
+modify=20261224091233;perm=adfrw;size=0;type=file;unique=FE00U10237F;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser; empty.txt
+modify=20261224091233;perm=adfrw;size=19;type=OS.unix=symlink;unique=FE00U102377;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0777;UNIX.owner=1001;UNIX.ownername=ftpuser; current
+modify=20261224091233;perm=adfrw;size=7;type=file;unique=FE00U10238F;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser; name -> arrow.txt
+modify=20261224091233;perm=flcdmpe;type=dir;unique=FE00U102379;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0700;UNIX.owner=1001;UNIX.ownername=ftpuser; A folder with spaces
+modify=20261224091233;perm=adfrw;size=10;type=file;unique=FE00U102397;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0755;UNIX.owner=1001;UNIX.ownername=ftpuser; deploy.sh
+modify=20261224091233;perm=adfrw;size=99;type=file;unique=FE00U10238D;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser;   leading spaces.txt
+modify=20261224091233;perm=flcdmpe;type=dir;unique=FE00U102376;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0755;UNIX.owner=1001;UNIX.ownername=ftpuser; releases
+modify=20261225080000;perm=adfrw;size=18342;type=file;unique=FE00U10237D;UNIX.group=1001;UNIX.groupname=ftpuser;UNIX.mode=0644;UNIX.owner=1001;UNIX.ownername=ftpuser; index.html

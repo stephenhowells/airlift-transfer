@@ -14,6 +14,7 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 
+#include "ftpfilesystem.h"
 #include "localfilesystem.h"
 #include "portalfilepicker.h"
 
@@ -75,7 +76,10 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
             const Server *server = m_servers.find(id);
             if (!server)
                 return std::nullopt;
-            return Pane::Source{server->label(), server->protocolName(), m_servers.connection(id)};
+            // Plain FTP says so wherever the pane shows its protocol.
+            const QString protocol = server->encrypted() ? server->protocolName()
+                                                         : tr("%1  ·  Not encrypted").arg(server->protocolName());
+            return Pane::Source{server->label(), protocol, m_servers.connection(id)};
         };
         connect(&m_servers, &ServerLibrary::sourceChanged, pane, &Pane::refreshSource);
         connect(pane, &Pane::locationChanged, this, [this, pane] {
@@ -107,7 +111,7 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
     };
     ends.mayAsk = [this](const QString &source) {
         const Server *server = m_servers.find(source);
-        return server && server->signIn == Server::Password;
+        return server && (server->signIn == Server::Password || server->protocol == Server::Ftp);
     };
     m_transfers = std::make_unique<TransferEngine>(ends, m_folders.state + QStringLiteral("/journal.sqlite3"));
     // Each pane lists what is arriving in the folder it shows, and fills
@@ -158,6 +162,8 @@ QVariantList Backend::servers() const {
     for (const Server &server : m_servers.servers()) {
         const QString user = server.user.isEmpty() ? QString() : server.user + QLatin1Char('@');
         QString detail = user + server.host;
+        if (server.protocol == Server::Ftp)
+            detail += QStringLiteral(" · ") + server.protocolName();
         if (server.storage()) {
             // The bucket, if not already its name, and where it is.
             const QString where = server.protocol == Server::R2 ? QStringLiteral("R2")
@@ -244,7 +250,9 @@ QVariantMap Backend::serverForm(const QString &id) const {
             {"pathStyle", server->pathStyle},
             {"account", server->account},
             {"jurisdiction", server->jurisdiction},
-            {"publicUrl", server->publicUrl}};
+            {"publicUrl", server->publicUrl},
+            {"tls", int(server->tls)},
+            {"pinFingerprint", server->pinFingerprint}};
 }
 
 QVariantMap Backend::saveServer(const QVariantMap &form) {
@@ -252,7 +260,7 @@ QVariantMap Backend::saveServer(const QVariantMap &form) {
     const QString existing = form.value("id").toString();
     Server server = m_servers.find(existing) ? *m_servers.find(existing) : Server();
     server.id = existing;
-    server.protocol = Server::Protocol(std::clamp(form.value("protocol").toInt(), 0, 2));
+    server.protocol = Server::Protocol(std::clamp(form.value("protocol").toInt(), 0, 3));
     server.name = form.value("name").toString();
     server.folder = form.value("folder").toString();
     if (server.storage()) {
@@ -292,14 +300,24 @@ QVariantMap Backend::saveServer(const QVariantMap &form) {
     }
     server.host = form.value("host").toString().trimmed();
     server.user = form.value("user").toString();
-    server.signIn = Server::SignIn(std::clamp(form.value("signIn").toInt(), 0, 2));
+    const bool ftp = server.protocol == Server::Ftp;
+    server.signIn = ftp ? Server::Password : Server::SignIn(std::clamp(form.value("signIn").toInt(), 0, 2));
     server.keyFile = server.signIn == Server::KeyFile ? form.value("keyFile").toString().trimmed() : QString();
     server.path = form.value("path").toString().trimmed();
+    if (ftp) {
+        const Server::FtpTls tls = Server::FtpTls(std::clamp(form.value("tls").toInt(), 0, 2));
+        // A certificate trusted for one way of connecting, or one let go.
+        if (tls != server.tls || form.value("forgetCertificate").toBool()) {
+            server.pin.clear();
+            server.pinFingerprint.clear();
+        }
+        server.tls = tls;
+    }
     const QString port = form.value("port").toString().trimmed();
     bool number = true;
     server.port = port.isEmpty() ? 0 : port.toInt(&number);
     if (!number || server.port < 0 || server.port > 65535)
-        return {{"problem", tr("Type a port from 1 to 65535, or leave it empty for 22.")}};
+        return {{"problem", tr("Type a port from 1 to 65535, or leave it empty for %1.").arg(server.defaultPort())}};
     if (const QString problem = server.problem(); !problem.isEmpty())
         return {{"problem", problem}};
     const QString id = m_servers.save(server);
@@ -681,7 +699,8 @@ void Backend::copyLink(int side, int seconds) {
             });
         return;
     }
-    // A server's sftp:// address, never with a password; a file:// one here.
+    // A server's sftp:// or ftp:// address, never with a password; a
+    // file:// one here.
     QStringList links;
     for (const QString &name : names)
         links << (server ? server->address(pane(side)->pathOf(name))
@@ -766,14 +785,26 @@ void Backend::openArguments(const QStringList &arguments, const QString &directo
             return;
         }
         // sftp://user@host:port/path opens a saved server that matches, or
-        // one for this session. A password in the address is ignored.
-        if (url.scheme() == QLatin1String("sftp") && !url.host().isEmpty()) {
+        // one for this session; ftp:// with TLS required, as every FTP
+        // server here is unless the person chooses otherwise, and ftps://
+        // with implicit TLS. A password in the address is ignored.
+        const QString scheme = url.scheme().toLower();
+        if ((scheme == QLatin1String("sftp") || scheme == QLatin1String("ftp") || scheme == QLatin1String("ftps")) && !url.host().isEmpty()) {
             Server server;
+            if (scheme != QLatin1String("sftp")) {
+                server.protocol = Server::Ftp;
+                server.signIn = Server::Password;
+                server.tls = scheme == QLatin1String("ftps") ? Server::ImplicitTls : Server::ExplicitTls;
+            }
             server.host = url.host();
             server.name = url.host();
             server.user = url.userName();
-            server.port = url.port(0);
+            server.port = url.port(0) == server.defaultPort() ? 0 : url.port(0);
             const QString path = url.path();
+            if (server.protocol == Server::Ftp && !FtpFileSystem::sendable(server.user + path)) {
+                emit notice(tr("That address has a line break in it, which FTP can't send."), true, {});
+                return;
+            }
             emit serverOpenRequested(m_servers.visitorFor(server), path == QLatin1String("/") ? QString() : path);
             return;
         }

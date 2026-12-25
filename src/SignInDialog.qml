@@ -79,6 +79,9 @@ Dialog {
     onAboutToShow: dialog.focusFirst()
     // Answered while it was still opening: close() then didn't take.
     onOpened: if (backend.prompter.current.id === undefined) dialog.close()
+    // Asked again while it was still closing (a password right after a
+    // certificate was trusted): open() then didn't take.
+    onClosed: if (backend.prompter.current.id !== undefined) dialog.open()
     // Escape, or closing it, declines.
     onRejected: dialog.answer(false)
 
