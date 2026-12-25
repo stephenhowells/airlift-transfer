@@ -3,17 +3,25 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Places: the folders pinned here, Home and Downloads to start with. The
-// place the keyboard's pane shows is marked, at the reduced strength of a
-// pane without the keyboard, as Paper's sidebar marks its source.
+// Places, the folders pinned here (Home and Downloads to start with), then
+// servers, under Servers or a folder of their own. What the keyboard's pane
+// shows is marked, at the reduced strength of a pane without the keyboard,
+// as Paper's sidebar marks its source; a server that is connected has one
+// quiet dot.
 Rectangle {
     id: bar
 
+    // What the keyboard's pane shows: "" and a path for this computer, or
+    // a server's id.
+    property string currentSource
     property string currentPath
     readonly property alias optionsButton: options
     signal placeChosen(string path)
+    signal serverChosen(string id)
     // `at`: the row, when the keyboard asked; otherwise at the pointer.
     signal placeMenuRequested(string path, var at)
+    signal serverMenuRequested(string id, var at)
+    signal addServerRequested()
     signal optionsRequested()
 
     readonly property int ui: Math.round(theme.textSize * 1.17)
@@ -29,26 +37,32 @@ Rectangle {
         id: list
         objectName: "placeList"
         anchors.fill: parent
-        anchors.topMargin: bar.ui * 1.6
+        anchors.topMargin: Math.round(bar.ui * 0.6)
         anchors.bottomMargin: statusRow.height
         anchors.leftMargin: 10
         anchors.rightMargin: 10
-        model: backend.places
+        model: backend.sidebarItems
         boundsBehavior: Flickable.StopAtBounds
-        interactive: false
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-        header: Label {
+        section.property: "section"
+        section.criteria: ViewSection.FullString
+        section.delegate: Label {
+            required property string section
             width: ListView.view.width
-            height: Math.round(implicitHeight + bar.ui * 0.95)
+            height: Math.round(implicitHeight + bar.ui * 1.95)
+            topPadding: Math.round(bar.ui * 1.0)
             leftPadding: 10
+            rightPadding: 10
             verticalAlignment: Text.AlignVCenter
             horizontalAlignment: Text.AlignLeft
-            text: qsTr("Places")
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            text: section
             font.pixelSize: Math.round(bar.ui * 0.78)
             font.weight: Font.DemiBold
             // Tracking pulls a joined script's letters apart.
-            font.letterSpacing: /[֐-ࣿיִ-ﻼ]/.test(text) ? 0 : 0.9
+            font.letterSpacing: /[֐-ࣿיִ-ﻼ]/.test(text) ? 0 : 0.9
             font.capitalization: Font.AllUppercase
             color: theme.quiet(0.5, bar.color)
         }
@@ -57,7 +71,9 @@ Rectangle {
             id: row
             required property var modelData
             required property int index
-            readonly property bool current: row.modelData.path === bar.currentPath
+            readonly property bool server: row.modelData.kind === "server"
+            readonly property bool current: row.server ? row.modelData.id === bar.currentSource
+                                                       : bar.currentSource === "" && row.modelData.path === bar.currentPath
             readonly property color surface: row.current ? Qt.rgba(bar.selection.r, bar.selection.g, bar.selection.b, 0.55) : bar.color
 
             width: ListView.view.width
@@ -87,7 +103,7 @@ Rectangle {
             Label {
                 id: label
                 anchors.left: parent.left
-                anchors.right: parent.right
+                anchors.right: dot.visible ? dot.left : parent.right
                 anchors.leftMargin: Math.round(10 + bar.ui * 1.15 + bar.ui * 0.65)
                 anchors.rightMargin: 10
                 anchors.verticalCenter: parent.verticalCenter
@@ -98,14 +114,28 @@ Rectangle {
                 color: row.current ? bar.fg : theme.quiet(0.8, row.surface)
             }
 
+            // Connected: one quiet dot, never the accent, which means focus.
+            Rectangle {
+                id: dot
+                objectName: "connectedDot"
+                visible: row.server && row.modelData.connected === true
+                anchors.right: parent.right
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.round(bar.ui * 0.42)
+                height: width
+                radius: width / 2
+                color: theme.quiet(0.55, row.surface, 3)
+            }
+
             HoverHandler { id: hover }
             TapHandler {
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 onTapped: (point, button) => {
                     if (button === Qt.LeftButton)
-                        bar.placeChosen(row.modelData.path)
+                        row.server ? bar.serverChosen(row.modelData.id) : bar.placeChosen(row.modelData.path)
                     else
-                        bar.placeMenuRequested(row.modelData.path, null)
+                        row.server ? bar.serverMenuRequested(row.modelData.id, null) : bar.placeMenuRequested(row.modelData.path, null)
                 }
             }
         }
@@ -113,7 +143,7 @@ Rectangle {
 
     WheelScroll { flickable: list }
 
-    // The one menu, at the foot of the column.
+    // + adds a server, ⋯ opens the menu, at the foot of the column.
     RowLayout {
         id: statusRow
         anchors.left: parent.left
@@ -123,6 +153,26 @@ Rectangle {
         anchors.rightMargin: 8
         height: Math.round(bar.ui * 3)
         spacing: 4
+
+        ToolButton {
+            objectName: "addServerButton"
+            Material.foreground: bar.muted
+            Material.roundedScale: theme.corner
+            focusPolicy: Qt.NoFocus
+            Accessible.name: qsTr("New Server")
+            onClicked: bar.addServerRequested()
+            contentItem: Item {
+                implicitWidth: Math.round(bar.ui * 1.3)
+                implicitHeight: implicitWidth
+                LineIcon {
+                    anchors.centerIn: parent
+                    width: Math.round(bar.ui * 1.15)
+                    height: width
+                    name: "plus"
+                    color: bar.muted
+                }
+            }
+        }
 
         Item { Layout.fillWidth: true }
 

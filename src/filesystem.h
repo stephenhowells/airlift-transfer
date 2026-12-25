@@ -75,6 +75,22 @@ public:
     virtual FsError trash(const QStringList &paths, QStringList &trashed, const CancelToken &token) = 0;
     // Puts back what trash() moved.
     virtual FsError restore(const QString &trashed, const QString &original, const CancelToken &token) = 0;
+    // Deletes for good, a folder with everything in it, never following a
+    // link; stops at the first that fails. Only without the Trash capability.
+    virtual FsError remove(const QStringList &paths, const CancelToken &token) = 0;
+    // Permission bits (07777). Only with the Permissions capability.
+    virtual FsError setPermissions(const QString &path, quint32 mode, const CancelToken &token) = 0;
+
+    // Signs in if it has to, asking what it must through a Prompter. The
+    // other methods call it themselves; the window calls it to learn home().
+    virtual FsError connect(const CancelToken &token) = 0;
+    // Where a server starts, its user's home there; empty for the local disk.
+    virtual QString home() const = 0;
+    virtual bool connected() const = 0;
+    // The one method any thread may call: breaks off a blocking call that
+    // ignores its token, by shutting the socket under it. The call then
+    // fails, and the next request connects again.
+    virtual void interrupt() = 0;
 };
 
 // Paths as every file system here writes them: absolute, '/' between

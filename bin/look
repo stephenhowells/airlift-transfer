@@ -11,7 +11,8 @@ out="$(realpath -m "${LOOK_OUT:-$root/design/screenshots}")"
 mkdir -p "$out"
 
 work="$(mktemp -d)"
-trap 'chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
+sshd_pid=""
+trap '[[ -n $sshd_pid ]] && kill "$sshd_pid" 2>/dev/null; chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
 
 # Everything the panes show lives in one template home.
 template="$work/template"
@@ -47,6 +48,91 @@ for i in range(50000):
     open(os.path.join(folder, f"file-{i:05d}.dat"), "w").close()
 EOF
 
+# The server shots talk to a real sshd on a loopback port, run as you with
+# throwaway keys, serving a small website. It offers passwords so the
+# password prompt can be seen; it can't check one without root.
+srv="$work/srv/example.com"
+mkdir -p "$srv"/{public/assets,logs,releases/2026-12-20,releases/2026-12-24}
+(
+    cd "$srv"
+    head -c 18342 /dev/zero > public/index.html
+    head -c 2210 /dev/zero > public/robots.txt
+    head -c 412000 /dev/zero > public/assets/app.js
+    head -c 88000 /dev/zero > public/assets/style.css
+    head -c 7340032 /dev/zero > logs/access.log
+    head -c 120 /dev/zero > .env
+    printf '#!/bin/sh\n' > deploy.sh
+    chmod 755 deploy.sh
+    head -c 1302 /dev/zero > README.md
+    ln -s releases/2026-12-24 current
+    touch -h -d '2026-12-24 09:12' ./* ./.env
+)
+ssh-keygen -q -t ed25519 -N '' -C look-host -f "$work/host_key"
+ssh-keygen -q -t ed25519 -N '' -C look-other-host -f "$work/other_host_key"
+ssh-keygen -q -t ed25519 -N '' -C look-client -f "$work/client_key"
+cp "$work/client_key.pub" "$work/authorized_keys"
+port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+cat > "$work/sshd_config" <<CONFIG
+Port $port
+ListenAddress 127.0.0.1
+HostKey $work/host_key
+PidFile $work/sshd.pid
+AuthorizedKeysFile $work/authorized_keys
+StrictModes no
+UsePAM no
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+Subsystem sftp internal-sftp
+LogLevel ERROR
+CONFIG
+/usr/sbin/sshd -D -e -f "$work/sshd_config" 2>"$work/sshd.log" &
+sshd_pid=$!
+for _ in $(seq 100); do
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
+    sleep 0.05
+done
+
+# A home that knows four servers, with the key, an SSH config to suggest
+# hosts from, and the server's host key as known_hosts holds it (or another
+# key, for `changed`; or none). Opens web-01, or the server named, in the
+# left pane and Downloads in the right.
+with_servers() {
+    local home="$1" known="${2:-known}" open="${3:-web-01}" user
+    user="$(id -un)"
+    mkdir -p "$home/.ssh" "$home/.config/airlift-transfer"
+    chmod 700 "$home/.ssh"
+    cp "$work/client_key" "$home/.ssh/id_ed25519"
+    case $known in
+        known) printf '[127.0.0.1]:%s %s\n' "$port" "$(cut -d' ' -f1,2 "$work/host_key.pub")" > "$home/.ssh/known_hosts" ;;
+        changed) printf '[127.0.0.1]:%s %s\n' "$port" "$(cut -d' ' -f1,2 "$work/other_host_key.pub")" > "$home/.ssh/known_hosts" ;;
+    esac
+    cat > "$home/.ssh/config" <<CONFIG
+Host staging
+  HostName 127.0.0.1
+  Port $port
+Host web-02 web-03
+  HostName 192.0.2.12
+Host bastion
+  HostName 192.0.2.1
+Host *
+  ServerAliveInterval 30
+CONFIG
+    cat > "$home/.config/airlift-transfer/config.json" <<CONFIG
+{"servers": [
+  {"id": "web-01", "name": "web-01", "protocol": "sftp", "host": "127.0.0.1", "port": $port, "user": "$user", "signIn": "automatic", "path": "$srv"},
+  {"id": "staging", "name": "staging", "protocol": "sftp", "host": "staging", "signIn": "automatic"},
+  {"id": "shop", "name": "Lindqvist shop", "folder": "Clients", "protocol": "sftp", "host": "127.0.0.1", "port": $port, "user": "deploy", "signIn": "password", "path": "$srv"},
+  {"id": "nas", "name": "Backups", "folder": "Clients", "protocol": "sftp", "host": "nas.lindqvist.se", "user": "backup", "signIn": "keyFile", "keyFile": "~/.ssh/id_ed25519"}
+]}
+CONFIG
+    printf '{"left": "%s", "leftSource": "%s", "right": "%s"}\n' "$srv" "$open" "$home/Downloads" \
+        > "$home/.local/state/airlift-transfer/state.json"
+}
+servers_new_key() { with_servers "$1" none; }
+servers_changed_key() { with_servers "$1" changed; }
+servers_password() { with_servers "$1" known shop; }
+
 write_theme() {
     mkdir -p "$1/.local/state/omarchy/current/theme"
     cat > "$1/.local/state/omarchy/current/theme/colors.toml"
@@ -70,7 +156,7 @@ shot() {
             > "$home/.local/state/airlift-transfer/state.json"
     fi
     [[ -n $setup ]] && "$setup" "$home"
-    HOME="$home" XDG_RUNTIME_DIR="$work/runtime-$name" XDG_CONFIG_HOME="$home/.config" \
+    env -u SSH_AUTH_SOCK HOME="$home" XDG_RUNTIME_DIR="$work/runtime-$name" XDG_CONFIG_HOME="$home/.config" \
         XDG_STATE_HOME="$home/.local/state" \
         QT_QPA_PLATFORM=offscreen OMARCHY_LOOK_SCREENSHOT="$out/$name.png" \
         OMARCHY_LOOK_SIZE="$size" OMARCHY_LOOK_KEYS="$keys" \
@@ -134,3 +220,12 @@ shot many 1280x800 "End" Many Downloads
 shot help 1280x800 "?"
 shot menu 1280x800 "J Menu"
 shot go-to 1280x800 "Ctrl+P"
+shot servers 1280x800 "J J" "" "" with_servers
+shot new-server 1280x800 "N w e b" "" "" with_servers
+shot host-key 1280x800 "" "" "" servers_new_key
+shot password 1280x800 "" "" "" servers_password
+shot changed-key 1280x800 "" "" "" servers_changed_key
+shot delete-remote 1280x800 "J J Delete" "" "" with_servers
+shot servers-tile 640x460 "J" "" "" with_servers
+shot remote-info 1280x800 "J J J J I" "" "" with_servers
+shot permissions 1280x800 "J J J J I P" "" "" with_servers

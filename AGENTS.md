@@ -10,6 +10,7 @@ A calm, keyboard-first file transfer app for Omarchy (Arch, Hyprland, Wayland), 
 bin/build                 # configure and build into build/ (Release)
 bin/test                  # build, then run the Qt tests offscreen (ctest); bin/test -V for every test function
 build/airlift_tests windowFitsANarrowTile   # one test function
+build/airlift_sftp_tests readsTheSshConfig  # one SFTP test, against a real sshd
 bin/look                  # the phase screenshots into design/screenshots/ (see Looking)
 cmake --install build --prefix ~/.local    # into the launcher, before it is packaged
 ```
@@ -21,7 +22,8 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 - `src/*.cpp, src/*.h` (except `main.cpp`) form the static library `airlift_core`, shared by the app and the tests; a new file there needs no CMake line.
 - `src/*.qml` and the fonts are compiled in through `src/resources.qrc`; **a new QML file needs a line there**.
 - `src/i18n/en.json` lists every string passed to `qsTr`/`tr`.
-- `tests/airlift_tests.cpp` is the one test binary; `tests/fakefilesystem.h` is the in-process fake file system.
+- `tests/airlift_tests.cpp` covers the app and the window; `tests/fakefilesystem.h` is the in-process fake file system.
+- `tests/sftp_tests.cpp` covers `SftpFileSystem` against a real sshd (`tests/sshd.h`, needs `/usr/sbin/sshd`) and, for passwords and two-step codes, an in-process libssh server (`tests/fakesshserver.h`).
 
 ## Conventions
 
@@ -51,11 +53,13 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 - Every request has an id; an answer whose id is no longer current is dropped. Every request has a cancel token; navigating away cancels it.
 - Sorting and diffing a listing run on the thread pool, never on the GUI thread.
 
-**Tests** follow Paper: Qt Test, in-process fakes, the real `Main.qml` loaded offscreen through the `Window` helper, temp directories for the theme, language, config, state and trash, and no network. Never touch the real home folder, trash or `~/.ssh`: tests set `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` to temp folders. Name test functions as sentences of behaviour (`aLateListingIsDropped`).
+**Tests** follow Paper: Qt Test, in-process fakes, the real `Main.qml` loaded offscreen through the `Window` helper, temp directories for the theme, language, config, state and trash, and no network beyond loopback. Never touch the real home folder, trash, keyring or `~/.ssh`: tests set `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` to temp folders, and the `Window` helper gives `Backend` a temp `sshDir`, no agent, and a `MemorySecretStore`.
+
+**Secrets.** Passwords and passphrases go only to the `SecretStore` (the Secret Service, or memory when none runs), and only after the server accepts them. They never reach settings, `FsError` text, logs or a copied address; libssh logging stays off. `aTypedPasswordIsNeverRepeated` and `aServerPasswordGoesOnlyToTheKeyring` check this. Name test functions as sentences of behaviour (`aLateListingIsDropped`).
 
 ## Looking
 
-Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_KEYS` and `OMARCHY_LOOK_DELAY_MS` support. `bin/look` builds a fixture home (folders with long, non-Latin and hostile names, an empty folder, an unreadable folder, two Omarchy themes, a large text size) and captures each phase's screenshots into `design/screenshots/`. Open every image and criticise it against the brief's section 4 before reporting; fix alignment, truncation and contrast.
+Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_KEYS` and `OMARCHY_LOOK_DELAY_MS` support. `bin/look` starts a throwaway sshd on a loopback port for the server shots, builds a fixture home (folders with long, non-Latin and hostile names, an empty folder, an unreadable folder, two Omarchy themes, a large text size) and captures each phase's screenshots into `design/screenshots/`. Open every image and criticise it against the brief's section 4 before reporting; fix alignment, truncation and contrast.
 
 ## Pitfalls
 
@@ -74,3 +78,10 @@ Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_
 - Window tests must wait for a dialog's fade-out before sending the next keys, or the keys reach the closing dialog.
 - A row's name is prefixed with a direction mark (U+200E, or U+200F when mirrored) so it lays out in the window's direction: without it an Arabic name in an English window shows its extension first.
 - `bin/look` keeps `XDG_RUNTIME_DIR` outside the fixture home, or the home listing shows a `runtime` folder.
+- With no `SSH_OPTIONS_SSH_DIR`, libssh finds `~/.ssh` through the password database, not `$HOME`. A fixture home therefore needs an explicit `sshDir`; `main.cpp` sets one when `OMARCHY_LOOK_SCREENSHOT` is set.
+- libssh gives a ProxyJump host port 22 and the local user, whatever the config says; `jumpBeforeConnection` in `sftpfilesystem.cpp` applies the jump host's own `Port` and `User`. The jump runs on a detached libssh thread, so its context outlives a failed attempt on purpose.
+- libssh runs `Match exec` while parsing a config, so only connecting parses it; the new-server form's host list reads `Host` and `Include` lines itself (`sshConfigHosts`).
+- An sshd session is the listener's grandchild (a privileged process and its child); `Sshd::killSessions` walks `/proc` to drop a connection.
+- `tests/sftp_tests.cpp` defines `WITH_SERVER` and `SSH_SUPPRESS_DEPRECATED` before including libssh, for the fake server's message API.
+- A worker waiting on the `Prompter` polls its cancel token every 100 ms; a withdrawn question drops any answer that arrived, which may hold a password.
+- An unprivileged sshd can't check passwords or keyboard-interactive (no PAM, no shadow), so those sign-ins are tested against `FakeSshServer`.

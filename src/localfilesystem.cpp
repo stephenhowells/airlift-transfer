@@ -17,7 +17,7 @@
 
 namespace {
 
-enum class Op { Open, Stat, MakeFolder, Rename, Restore };
+enum class Op { Open, Stat, MakeFolder, Rename, Restore, Permissions };
 
 QString systemMessage(int error) {
     char buffer[256];
@@ -110,6 +110,7 @@ FsError LocalFileSystem::errnoError(int error, int action, const QString &path) 
         case Op::MakeFolder: message = tr("You can't make a folder here. Check this folder's permissions."); break;
         case Op::Rename: message = tr("You can't rename %1. Check this folder's permissions.").arg(name); break;
         case Op::Restore: message = tr("%1 can't be put back. Check its folder's permissions.").arg(name); break;
+        case Op::Permissions: message = tr("You can't change the permissions of %1, because it isn't yours.").arg(name); break;
         }
     } else {
         switch (op) {
@@ -118,6 +119,7 @@ FsError LocalFileSystem::errnoError(int error, int action, const QString &path) 
         case Op::MakeFolder: message = tr("The folder couldn't be made. Try again."); break;
         case Op::Rename: message = tr("%1 couldn't be renamed. Try again.").arg(name); break;
         case Op::Restore: message = tr("%1 couldn't be put back.").arg(name); break;
+        case Op::Permissions: message = tr("The permissions of %1 couldn't be changed.").arg(name); break;
         }
     }
     return FsError(kind, message, systemMessage(error) + QStringLiteral(" (") + path + QLatin1Char(')'));
@@ -279,5 +281,18 @@ FsError LocalFileSystem::restore(const QString &trashed, const QString &original
     // The trash keeps a note of where each item came from, beside "files".
     const QString trashFolder = Paths::parent(Paths::parent(trashed));
     QFile::remove(trashFolder + QStringLiteral("/info/") + Paths::name(trashed) + QStringLiteral(".trashinfo"));
+    return {};
+}
+
+// Local items go to the trash instead, so this is never asked for.
+FsError LocalFileSystem::remove(const QStringList &, const CancelToken &) {
+    return FsError(FsError::NotSupported, tr("Items on this computer go to the trash."));
+}
+
+FsError LocalFileSystem::setPermissions(const QString &path, quint32 mode, const CancelToken &token) {
+    if (token.stopped())
+        return FsError(FsError::Cancelled, {});
+    if (::chmod(QFile::encodeName(path).constData(), mode & 07777) != 0)
+        return errnoError(errno, int(Op::Permissions), path);
     return {};
 }

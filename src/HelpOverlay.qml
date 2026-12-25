@@ -90,7 +90,7 @@ Popup {
                             { keys: "Enter", action: qsTr("Open the folder, or the file in its app") },
                             { keys: "Tab", action: qsTr("Other pane") },
                             { keys: "Alt  ←  →", action: qsTr("Back and forward") },
-                            { keys: "G  G", action: qsTr("Go to a place or recent folder") },
+                            { keys: "G  G", action: qsTr("Go to a place, server or recent folder") },
                             { keys: "Ctrl  L", action: qsTr("Type a path") },
                             { keys: "/", action: qsTr("Filter this folder") },
                             { keys: ".", action: qsTr("Show or hide hidden files") },
@@ -99,10 +99,11 @@ Popup {
                             { keys: "Q", action: qsTr("Quit") }
                         ],
                         [
-                            { keys: "I", action: qsTr("Info") },
+                            { keys: "I", action: qsTr("Info, then P for permissions") },
                             { keys: "F2", action: qsTr("Rename") },
                             { keys: "Shift  N", action: qsTr("New folder") },
-                            { keys: "Del", action: qsTr("Move to the trash") },
+                            { keys: "N", action: qsTr("New server") },
+                            { keys: "Del", action: qsTr("Move to the trash, or delete on a server") },
                             { keys: "Z", action: qsTr("Undo a rename or trash") },
                             { keys: "C", action: qsTr("Copy the link") },
                             { keys: "Shift  C", action: qsTr("Copy the path") },

@@ -38,6 +38,9 @@ Item {
     property int pathRequest: -1
     property string pathError
     property bool detailsShown: false
+    // A server signing in, before it has said where its home is; said once
+    // that takes long enough to notice.
+    readonly property bool connecting: view.pane.remote && view.pane.path === "" && !view.pane.failed && view.pane.loading
     // Moves on when the window comes forward or the folder is listed, so
     // "Today" stays true without a timer ticking.
     property date now: new Date()
@@ -64,7 +67,7 @@ Item {
         view.filtering = false
         view.typingPath = true
         view.pathError = ""
-        pathField.text = backend.displayPath(view.pane.path)
+        pathField.text = view.pane.remote ? view.pane.path : backend.displayPath(view.pane.path)
         pathField.forceActiveFocus()
         pathField.selectAll()
     }
@@ -79,7 +82,7 @@ Item {
     // A folder from elsewhere (a second launch): shown here, as if typed.
     function goTo(path) {
         view.activated()
-        view.pathRequest = backend.goToPath(view.side, path)
+        view.pathRequest = backend.goToPath(view.side, path, true)
     }
 
     function answered(request, error) {
@@ -236,10 +239,12 @@ Item {
                         id: crumb
                         required property var modelData
                         required property int index
-                        // Root is a "/" step already; "~" needs one after it.
+                        // Root is a "/" step already; "~" needs one after it. A
+                        // server's path reads from its name, with room around
+                        // each step: "web-01 / var / www".
                         Label {
-                            visible: crumb.index > (view.pane.crumbs[0].path === "/" ? 1 : 0)
-                            text: "/"
+                            visible: crumb.index > (!view.pane.remote && view.pane.crumbs[0].path === "/" ? 1 : 0)
+                            text: view.pane.remote ? " / " : "/"
                             font.pixelSize: Math.round(view.ui * 0.86)
                             color: view.muted
                         }
@@ -497,7 +502,7 @@ Item {
         anchors.centerIn: list
         width: Math.min(list.width - 48, view.ui * 22)
         spacing: Math.round(view.ui * 0.6)
-        visible: list.count === 0 && view.pane.settled && !view.pane.model.busy
+        visible: (list.count === 0 && view.pane.settled && !view.pane.model.busy) || view.connecting
 
         Label {
             objectName: "emptyText"
@@ -507,6 +512,7 @@ Item {
             textFormat: Text.PlainText
             color: view.pane.failed ? theme.quiet(0.75, theme.background) : view.muted
             text: view.pane.failed ? view.pane.errorMessage
+                : view.connecting ? qsTr("Connecting to %1…").arg(view.pane.sourceName)
                 : view.pane.filter !== "" ? qsTr("Nothing here matches “%1”.").arg(view.pane.filter)
                 : view.pane.model.hiddenCount > 0 ? qsTr("Only hidden items here. Press . to show them.")
                 : qsTr("This folder is empty.")
@@ -565,15 +571,18 @@ Item {
             color: view.muted
             readonly property var model: view.pane.model
             text: {
-                if (view.pane.failed)
-                    return ""
+                // Nothing counted until the first items arrive: a server
+                // still connecting has no "0 items".
+                if (view.pane.failed || view.pane.path === "" || (!view.pane.settled && model.count === 0))
+                    return view.pane.protocol
                 const items = view.pane.filter !== "" ? qsTr("%1 of %Ln items", "", model.total).arg(model.count.toLocaleString(Qt.locale(), "f", 0))
                                                       : qsTr("%Ln items", "", model.count)
-                return model.markedCount > 0 ? items + "  ·  " + qsTr("%Ln selected", "", model.markedCount) : items
+                const shown = model.markedCount > 0 ? items + "  ·  " + qsTr("%Ln selected", "", model.markedCount) : items
+                return view.pane.protocol !== "" ? shown + "  ·  " + view.pane.protocol : shown
             }
         }
         Label {
-            visible: view.pane.loading
+            visible: view.pane.loading && !view.connecting
             font.pixelSize: Math.round(view.ui * 0.82)
             color: view.muted
             text: qsTr("Reading…")

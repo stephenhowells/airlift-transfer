@@ -22,7 +22,9 @@
 #include "filelistmodel.h"
 #include "localfilesystem.h"
 #include "pane.h"
+#include "secretstore.h"
 #include "singleinstance.h"
+#include "sshd.h"
 #include "swipegesture.h"
 #include "theme.h"
 #include "translator.h"
@@ -46,6 +48,15 @@ QQuickItem *item(QQuickItem *from, const QString &name) {
             return found;
     }
     return nullptr;
+}
+
+// How many of the items with this objectName are shown, as each row of a
+// list has its own.
+int shown(QQuickItem *from, const QString &name) {
+    int count = 0;
+    for (auto *child : from->childItems())
+        count += (child->objectName() == name && child->isVisible()) + shown(child, name);
+    return count;
 }
 
 QJsonObject readCatalog(const QString &path) {
@@ -222,11 +233,20 @@ struct Window {
     QStringList opened;
     QQuickWindow *window = nullptr;
 
-    Window(QTemporaryDir &dir)
+    // SSH reads the temp home's .ssh and keeps secrets in memory, unless
+    // the test points it at a server's client folder.
+    Window(QTemporaryDir &dir, Backend::Ssh ssh = {})
         : oldHome(qgetenv("HOME")), translator((qputenv("HOME", dir.path().toUtf8()), dir.filePath("language"))),
           theme(dir.path()) {
+        if (ssh.settings.sshDir.isEmpty())
+            ssh.settings.sshDir = dir.filePath(".ssh");
+        if (ssh.settings.identityAgent.isEmpty())
+            ssh.settings.identityAgent = ssh.settings.sshDir + "/no-agent";
+        if (!ssh.secrets)
+            ssh.secrets = std::make_shared<MemorySecretStore>();
         backend = std::make_unique<Backend>(Backend::Folders{dir.filePath(".config/airlift-transfer"),
-                                                             dir.filePath(".local/state/airlift-transfer"), dir.path()});
+                                                             dir.filePath(".local/state/airlift-transfer"), dir.path()},
+                                            ssh);
         backend->opener = [this](const QUrl &url) {
             opened << url.toLocalFile();
             return true;
@@ -865,6 +885,174 @@ private slots:
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
         QGuiApplication::setLayoutDirection(Qt::LeftToRight);
         QLocale::setDefault(QLocale(QLocale::English));
+    }
+
+    // The whole way to a server, from the keyboard, against a real sshd: N
+    // adds it, the new host key is asked about, the pane browses, Delete
+    // says it is for good, a dropped connection is listed again, and a
+    // changed host key stops it with no prompt to click past.
+    void windowAddsAServerAndWorksOnIt() {
+        if (!QFile::exists("/usr/sbin/sshd"))
+            QSKIP("OpenSSH's sshd isn't installed.");
+        qunsetenv("SSH_AUTH_SOCK");
+        Sshd sshd;
+        sshd.authorize(sshd.makeKey("id_ed25519"));
+        QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+        const QString remote = sshd.path("site");
+        QDir().mkpath(remote + "/assets");
+        write(remote + "/index.html", "<!doctype html>\n");
+        write(remote + "/notes.md", "notes\n");
+        QVERIFY(sshd.start());
+
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Backend::Ssh ssh;
+        ssh.settings.sshDir = sshd.clientDir();
+        ssh.settings.timeoutSeconds = 5;
+        Window w(dir, ssh);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left();
+        QTRY_COMPARE(left->model()->rowCount(), 3);
+
+        auto *form = w.popup("serverDialog");
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(form->property("visible").toBool());
+        typeText(window, "127.0.0.1");
+        form->findChild<QObject *>("serverPort")->setProperty("text", QString::number(sshd.port()));
+        form->findChild<QObject *>("serverUser")->setProperty("text", Sshd::user());
+        form->findChild<QObject *>("serverName")->setProperty("text", "web-01");
+        form->findChild<QObject *>("serverPath")->setProperty("text", remote);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!form->property("visible").toBool());
+        QCOMPARE(w.backend->servers().size(), 1);
+        const QString id = w.backend->servers().first().toMap().value("id").toString();
+
+        // It opens where the keyboard was, and asks about the new host key.
+        auto *signIn = w.popup("signIn");
+        QTRY_VERIFY(signIn->property("visible").toBool());
+        QCOMPARE(signIn->property("title").toString(), QString("Trust web-01?"));
+        QCOMPARE(signIn->findChild<QObject *>("fingerprint")->property("text").toString(),
+                 "ED25519\n" + sshd.fingerprint(sshd.path("host_ed25519")));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!signIn->property("visible").toBool());
+        QTRY_COMPARE(left->path(), remote);
+        QTRY_COMPARE(left->model()->rowCount(), 3);
+        QCOMPARE(left->sourceName(), QString("web-01"));
+        QCOMPARE(left->protocol(), QString("SFTP"));
+        QTRY_COMPARE(shown(window->contentItem(), "connectedDot"), 1);
+        const QString knownHosts = sshd.clientDir() + "/known_hosts";
+        QVERIFY(QFile::exists(knownHosts));
+
+        // The server is in Go to by name.
+        bool listed = false;
+        for (const QVariant &entry : w.backend->goToItems())
+            listed |= entry.toMap().value("value").toString() == "server:" + id;
+        QVERIFY(listed);
+
+        // P in Info opens Permissions…, which takes the mode as a number too.
+        QFile::setPermissions(remote + "/index.html", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup
+                                                          | QFileDevice::ReadOther);
+        left->reload();
+        QTRY_VERIFY(left->settled());
+        left->setCurrentIndex(left->model()->find("index.html"));
+        QTest::keyClick(window, Qt::Key_I);
+        auto *info = w.popup("info");
+        QTRY_VERIFY(info->property("visible").toBool());
+        QVERIFY(info->property("canChangePermissions").toBool());
+        QTest::keyClick(window, Qt::Key_P);
+        QTRY_VERIFY(!info->property("visible").toBool());
+        auto *permissions = w.popup("permissions");
+        QTRY_VERIFY(permissions->property("visible").toBool());
+        QCOMPARE(permissions->property("title").toString(), QString("Permissions of index.html"));
+        auto *octal = permissions->findChild<QObject *>("octalField");
+        QCOMPARE(octal->property("text").toString(), QString("644"));
+        QTRY_VERIFY(octal->property("activeFocus").toBool());
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        typeText(window, "640");
+        auto *grid = permissions->property("contentItem").value<QQuickItem *>();
+        QVERIFY(item(grid, "permission3")->property("checked").toBool());
+        QVERIFY(!item(grid, "permission6")->property("checked").toBool());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!permissions->property("visible").toBool());
+        QCOMPARE(QFile::permissions(remote + "/index.html") & 0x7077,
+                 QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup);
+
+        // A server has no trash: Delete says so, and it is gone for good.
+        left->setCurrentIndex(left->model()->find("notes.md"));
+        QTest::keyClick(window, Qt::Key_Delete);
+        auto *confirm = w.popup("confirm");
+        QTRY_VERIFY(confirm->property("visible").toBool());
+        QCOMPARE(confirm->property("title").toString(), QString("Delete notes.md for good?"));
+        QCOMPARE(confirm->property("message").toString(),
+                 QString("web-01 has no trash, so this can't be undone. Folders go with everything in them."));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!QFile::exists(remote + "/notes.md"));
+        QTRY_COMPARE(left->model()->rowCount(), 2);
+        QVERIFY(!w.backend->undoable());
+
+        // An sftp:// address, as a second launch hands over, opens the saved
+        // server that matches; a password in it is ignored.
+        w.backend->openArguments({QStringLiteral("sftp://%1:pw-in-link@127.0.0.1:%2%3/assets")
+                                      .arg(Sshd::user())
+                                      .arg(sshd.port())
+                                      .arg(remote)},
+                                 dir.path());
+        QTRY_COMPARE(left->path(), remote + "/assets");
+        QCOMPARE(left->source(), id);
+        QCOMPARE(w.backend->servers().size(), 1);
+        QVERIFY(!signIn->property("visible").toBool());
+        left->back();
+        QTRY_COMPARE(left->path(), remote);
+
+        // The connection drops; the next listing connects again by itself.
+        write(remote + "/after.txt", "after\n");
+        sshd.killSessions();
+        left->reload();
+        QTRY_COMPARE_WITH_TIMEOUT(left->model()->rowCount(), 3, 15000);
+        QVERIFY(!left->failed());
+
+        // The server is set up again with a new host key: the pane says
+        // why it stopped, and nothing offers to trust the new key.
+        w.backend->disconnectServer(id);
+        sshd.stop();
+        QVERIFY(sshd.start("host2_ed25519"));
+        left->reload();
+        QTRY_VERIFY_WITH_TIMEOUT(left->failed(), 15000);
+        QVERIFY2(left->errorMessage().startsWith("web-01's host key has changed since you last connected."),
+                 qPrintable(left->errorMessage()));
+        QVERIFY(!signIn->property("visible").toBool());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // A password typed into the server form goes to the keyring alone,
+    // never to the settings, and goes from it when the server is removed.
+    void aServerPasswordGoesOnlyToTheKeyring() {
+        QTemporaryDir dir;
+        auto secrets = std::make_shared<MemorySecretStore>();
+        Backend::Ssh ssh;
+        ssh.settings.sshDir = dir.filePath(".ssh");
+        ssh.secrets = secrets;
+        Backend backend(Backend::Folders{dir.filePath("config"), dir.filePath("state"), dir.path()}, ssh);
+        const QString id = backend
+                               .saveServer({{"host", "files.example.test"},
+                                            {"user", "ana"},
+                                            {"signIn", 2},
+                                            {"password", "pw-7d3f-hunter2"}})
+                               .value("id")
+                               .toString();
+        QVERIFY(!id.isEmpty());
+        const QString account = "server:" + id + ":password";
+        QTRY_COMPARE(secrets->lookup(account), std::optional<QString>("pw-7d3f-hunter2"));
+        QFile config(dir.filePath("config/config.json"));
+        QVERIFY(config.open(QIODevice::ReadOnly));
+        const QByteArray saved = config.readAll();
+        QVERIFY(saved.contains("files.example.test"));
+        QVERIFY(!saved.contains("pw-7d3f"));
+
+        backend.removeServer(id);
+        QTRY_COMPARE(secrets->lookup(account), std::nullopt);
+        QVERIFY(backend.servers().isEmpty());
     }
 
     // A folder that can't be opened says why and what to do, with the

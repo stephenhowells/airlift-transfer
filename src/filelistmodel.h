@@ -49,6 +49,8 @@ public:
     Q_INVOKABLE int find(const QString &name) const;
     Q_INVOKABLE QString nameAt(int row) const { return row >= 0 && row < m_rows.size() ? m_rows[row].name : QString(); }
     Q_INVOKABLE bool isFolder(int row) const { return row >= 0 && row < m_rows.size() && m_rows[row].isFolder(); }
+    // Permission bits (07777), for the permissions dialog.
+    Q_INVOKABLE int modeAt(int row) const { return row >= 0 && row < m_rows.size() ? int(m_rows[row].mode) : 0; }
 
     // A new listing. `refresh` says it is the folder already shown, so rows
     // change in place; otherwise the model is reset.

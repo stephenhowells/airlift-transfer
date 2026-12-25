@@ -10,7 +10,11 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Concurrent Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Concurrent DBus Test)
+find_package(PkgConfig REQUIRED)
+# SFTP, and the desktop's keyring (the Secret Service).
+pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh>=0.11)
+pkg_check_modules(LIBSECRET REQUIRED IMPORTED_TARGET libsecret-1)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -19,7 +23,8 @@ list(REMOVE_ITEM airlift_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(airlift_core STATIC ${airlift_sources})
 target_include_directories(airlift_core PUBLIC src)
 target_link_libraries(airlift_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Concurrent)
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Concurrent Qt6::DBus
+  PkgConfig::LIBSSH PkgConfig::LIBSECRET)
 target_compile_options(airlift_core PUBLIC -Wall -Wextra)
 
 add_executable(airlift-transfer src/main.cpp src/resources.qrc)
@@ -32,6 +37,13 @@ add_executable(airlift_tests tests/airlift_tests.cpp tests/fakefilesystem.h src/
 target_link_libraries(airlift_tests PRIVATE airlift_core Qt6::Test)
 add_test(NAME airlift_tests COMMAND airlift_tests)
 set_tests_properties(airlift_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+
+# Against a real sshd on a loopback port, and an in-process libssh server
+# for the sign-in methods an unprivileged sshd can't check (passwords, codes).
+add_executable(airlift_sftp_tests tests/sftp_tests.cpp tests/sshd.h tests/fakesshserver.h src/resources.qrc)
+target_link_libraries(airlift_sftp_tests PRIVATE airlift_core Qt6::Test)
+add_test(NAME airlift_sftp_tests COMMAND airlift_sftp_tests)
+set_tests_properties(airlift_sftp_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 
 # `cmake --install build --prefix ~/.local` puts the app in the launcher
 # before it is packaged; a package installs the same files under /usr.

@@ -14,6 +14,7 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "secretstore.h"
 #include "singleinstance.h"
 #include "swipegesture.h"
 #include "theme.h"
@@ -52,7 +53,15 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
-    Backend backend;
+    // A look runs in a fixture home: SSH reads that home's .ssh, where
+    // libssh would otherwise find the real one through the password
+    // database, and secrets stay in memory, away from the real keyring.
+    Backend::Ssh ssh;
+    if (looking) {
+        ssh.settings.sshDir = QDir::homePath() + "/.ssh";
+        ssh.secrets = std::make_shared<MemorySecretStore>();
+    }
+    Backend backend({}, ssh);
     // The panes swiped from one to the next in a narrow tile. Made before
     // the engine, so it outlives the bindings that read it.
     SwipeGesture paneSwipe;

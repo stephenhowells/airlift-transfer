@@ -60,6 +60,12 @@ public:
     FsError rename(const QString &, const QString &, const CancelToken &) override { return unsupported(); }
     FsError trash(const QStringList &, QStringList &, const CancelToken &) override { return unsupported(); }
     FsError restore(const QString &, const QString &, const CancelToken &) override { return unsupported(); }
+    FsError remove(const QStringList &, const CancelToken &) override { return unsupported(); }
+    FsError setPermissions(const QString &, quint32, const CancelToken &) override { return unsupported(); }
+    FsError connect(const CancelToken &) override { return {}; }
+    QString home() const override { return {}; }
+    bool connected() const override { return true; }
+    void interrupt() override {}
 
 private:
     static FsError unsupported() { return FsError(FsError::NotSupported, QStringLiteral("Not in the fake.")); }

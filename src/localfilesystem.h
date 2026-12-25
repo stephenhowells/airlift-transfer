@@ -17,6 +17,12 @@ public:
     FsError rename(const QString &from, const QString &to, const CancelToken &token) override;
     FsError trash(const QStringList &paths, QStringList &trashed, const CancelToken &token) override;
     FsError restore(const QString &trashed, const QString &original, const CancelToken &token) override;
+    FsError remove(const QStringList &paths, const CancelToken &token) override;
+    FsError setPermissions(const QString &path, quint32 mode, const CancelToken &token) override;
+    FsError connect(const CancelToken &) override { return {}; }
+    QString home() const override { return {}; }
+    bool connected() const override { return true; }
+    void interrupt() override {}
 
     // A name no folder can hold: empty, "." or "..", or with a slash or NUL.
     static FsError checkName(const QString &name);

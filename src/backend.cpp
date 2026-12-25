@@ -12,15 +12,18 @@
 #include <QStandardPaths>
 
 #include "localfilesystem.h"
+#include "portalfilepicker.h"
 
 namespace {
 constexpr int RecentSize = 30;
 constexpr int UndoMs = 8000;
 } // namespace
 
-Backend::Backend(Folders folders, QObject *parent)
+Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
     : QObject(parent), m_folders(std::move(folders)),
-      m_local([] { return std::make_unique<LocalFileSystem>(); }, QStringLiteral("airlift-local")) {
+      m_sshConfig((ssh.settings.sshDir.isEmpty() ? QDir::homePath() + "/.ssh" : ssh.settings.sshDir) + "/config"),
+      m_local([] { return std::make_unique<LocalFileSystem>(); }, QStringLiteral("airlift-local")),
+      m_servers(ssh.settings, ssh.secrets ? ssh.secrets : std::make_shared<KeyringSecretStore>()) {
     if (m_folders.config.isEmpty())
         m_folders.config = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/airlift-transfer";
     if (m_folders.state.isEmpty())
@@ -40,6 +43,19 @@ Backend::Backend(Folders folders, QObject *parent)
     connect(&m_stateSave, &QTimer::timeout, this, &Backend::saveState);
 
     loadConfig();
+    connect(&m_servers, &ServerLibrary::changed, this, [this] {
+        saveConfig();
+        emit serversChanged();
+        emit sidebarChanged();
+    });
+    connect(&m_servers, &ServerLibrary::connectionsChanged, this, [this] {
+        emit serversChanged();
+        emit sidebarChanged();
+    });
+    connect(&m_servers, &ServerLibrary::keyringMissing, this, [this] {
+        emit notice(tr("No keyring is running, so Airlift will remember passwords only until it quits."), false, {});
+    });
+    connect(this, &Backend::placesChanged, this, &Backend::sidebarChanged);
     QJsonObject state;
     if (QFile file(m_folders.state + "/state.json"); file.open(QIODevice::ReadOnly))
         state = QJsonDocument::fromJson(file.readAll()).object();
@@ -52,7 +68,18 @@ Backend::Backend(Folders folders, QObject *parent)
     for (Pane *pane : {m_left, m_right}) {
         pane->setShowHidden(m_showHidden);
         pane->setSortOrder(m_sort);
+        pane->sources = [this](const QString &id) -> std::optional<Pane::Source> {
+            const Server *server = m_servers.find(id);
+            if (!server)
+                return std::nullopt;
+            return Pane::Source{server->label(), QStringLiteral("SFTP"), m_servers.connection(id)};
+        };
+        connect(&m_servers, &ServerLibrary::sourceChanged, pane, &Pane::refreshSource);
         connect(pane, &Pane::locationChanged, this, [this, pane] {
+            m_stateSave.start();
+            // Recent folders are this computer's; servers are in Go to by name.
+            if (pane->remote() || pane->path().isEmpty())
+                return;
             m_recent.removeAll(pane->path());
             m_recent.prepend(pane->path());
             while (m_recent.size() > RecentSize)
@@ -66,8 +93,16 @@ Backend::Backend(Folders folders, QObject *parent)
         const QString path = state.value(key).toString();
         return path.startsWith('/') ? path : fallback;
     };
-    m_left->open(saved("left", m_folders.home));
-    m_right->open(saved("right", downloads.isEmpty() ? m_folders.home : downloads));
+    // A pane left on a server opens there again, connecting as it does.
+    const auto restore = [&](Pane *pane, const char *key, const QString &fallback) {
+        const QString source = state.value(QString::fromLatin1(key) + "Source").toString();
+        if (!source.isEmpty() && m_servers.find(source))
+            pane->openSource(source, state.value(key).toString());
+        else
+            pane->open(saved(key, fallback));
+    };
+    restore(m_left, "left", m_folders.home);
+    restore(m_right, "right", downloads.isEmpty() ? m_folders.home : downloads);
 }
 
 Backend::~Backend() {
@@ -82,6 +117,137 @@ QVariantList Backend::places() const {
                               {"path", place.path},
                               {"icon", place.path == m_folders.home ? "home" : place.path == downloads ? "download" : "folder"}};
     return places;
+}
+
+QVariantList Backend::servers() const {
+    QVariantList servers;
+    for (const Server &server : m_servers.servers()) {
+        const QString user = server.user.isEmpty() ? QString() : server.user + QLatin1Char('@');
+        servers << QVariantMap{{"id", server.id},
+                               {"name", server.label()},
+                               {"folder", server.folder},
+                               {"detail", user + server.host},
+                               {"connected", m_servers.connected(server.id)}};
+    }
+    return servers;
+}
+
+QVariantList Backend::sidebarItems() const {
+    QVariantList items;
+    for (const QVariant &value : places()) {
+        QVariantMap place = value.toMap();
+        place.insert("kind", "place");
+        place.insert("section", tr("Places"));
+        items << place;
+    }
+    // Servers without a folder first, under Servers, then each folder's in
+    // the order the folders first appear.
+    QStringList folders{QString()};
+    for (const Server &server : m_servers.servers())
+        if (!folders.contains(server.folder))
+            folders << server.folder;
+    for (const QString &folder : folders)
+        for (const QVariant &value : servers()) {
+            QVariantMap server = value.toMap();
+            if (server.value("folder").toString() != folder)
+                continue;
+            server.insert("kind", "server");
+            server.insert("section", folder.isEmpty() ? tr("Servers") : folder);
+            server.insert("icon", "server");
+            items << server;
+        }
+    return items;
+}
+
+void Backend::openPlace(int side, const QString &path) {
+    pane(side)->openSource(QString(), path);
+}
+
+void Backend::goTo(int side, const QString &value) {
+    if (value.startsWith(QLatin1String("server:")))
+        openServer(side, value.mid(7));
+    else
+        openPlace(side, value);
+}
+
+void Backend::openServer(int side, const QString &id, const QString &path) {
+    const Server *server = m_servers.find(id);
+    if (!server)
+        return;
+    pane(side)->openSource(id, path.isEmpty() ? server->path : path);
+}
+
+QStringList Backend::sshHosts() const {
+    return sshConfigHosts(m_sshConfig);
+}
+
+QVariantMap Backend::serverForm(const QString &id) const {
+    const Server *server = m_servers.find(id);
+    if (!server)
+        return {};
+    return {{"id", server->id},     {"name", server->name}, {"folder", server->folder},
+            {"host", server->host}, {"port", server->port > 0 ? QString::number(server->port) : QString()},
+            {"user", server->user}, {"signIn", int(server->signIn)},
+            {"keyFile", server->keyFile}, {"path", server->path}};
+}
+
+QVariantMap Backend::saveServer(const QVariantMap &form) {
+    Server server;
+    server.id = form.value("id").toString();
+    server.name = form.value("name").toString();
+    server.folder = form.value("folder").toString();
+    server.host = form.value("host").toString().trimmed();
+    server.user = form.value("user").toString();
+    server.signIn = Server::SignIn(std::clamp(form.value("signIn").toInt(), 0, 2));
+    server.keyFile = server.signIn == Server::KeyFile ? form.value("keyFile").toString().trimmed() : QString();
+    server.path = form.value("path").toString().trimmed();
+    const QString port = form.value("port").toString().trimmed();
+    bool number = true;
+    server.port = port.isEmpty() ? 0 : port.toInt(&number);
+    if (!number || server.port < 0 || server.port > 65535)
+        return {{"problem", tr("Type a port from 1 to 65535, or leave it empty for 22.")}};
+    if (const QString problem = server.problem(); !problem.isEmpty())
+        return {{"problem", problem}};
+    const QString id = m_servers.save(server);
+    const QString password = form.value("password").toString();
+    if (server.signIn == Server::Password && !password.isEmpty()) {
+        const Server *saved = m_servers.find(id);
+        m_servers.storeSecret(saved->passwordAccount(), tr("Airlift: %1").arg(saved->label()), password);
+    }
+    return {{"id", id}};
+}
+
+void Backend::removeServer(const QString &id) {
+    m_servers.remove(id);
+}
+
+void Backend::disconnectServer(const QString &id) {
+    m_servers.disconnect(id);
+}
+
+void Backend::setFilePicker(std::unique_ptr<FilePicker> picker) {
+    m_picker = std::move(picker);
+    connect(m_picker.get(), &FilePicker::openSelected, this, [this](const QUrl &url) {
+        const QString path = url.toLocalFile();
+        emit keyFileChosen(path.startsWith(m_folders.home + '/') ? QStringLiteral("~") + path.mid(m_folders.home.size()) : path);
+    });
+    connect(m_picker.get(), &FilePicker::failed, this, [this](const QString &message) { emit notice(message, true, {}); });
+}
+
+void Backend::chooseKeyFile() {
+    if (!m_picker)
+        setFilePicker(std::make_unique<PortalFilePicker>());
+    m_picker->openKeyFile();
+}
+
+Connection *Backend::connectionFor(const QString &source) {
+    return source.isEmpty() ? &m_local : m_servers.connection(source);
+}
+
+void Backend::reloadFolder(const QString &source, const QString &folder) {
+    for (Pane *pane : {m_left, m_right})
+        if (pane->source() == source && pane->path() == folder)
+            pane->reload();
 }
 
 void Backend::setShowHidden(bool show) {
@@ -154,6 +320,13 @@ QVariantList Backend::goToItems() const {
                              {"glyph", place.value("icon")},
                              {"value", place.value("path")}};
     }
+    for (const QVariant &value : servers()) {
+        const QVariantMap server = value.toMap();
+        items << QVariantMap{{"title", server.value("name")},
+                             {"detail", server.value("detail")},
+                             {"glyph", "server"},
+                             {"value", QStringLiteral("server:") + server.value("id").toString()}};
+    }
     for (const QString &path : m_recent) {
         if (isPinned(path))
             continue;
@@ -173,14 +346,14 @@ QString Backend::displayPath(const QString &path) const {
     return FileEntry::visibleName(path);
 }
 
-QString Backend::expand(const QString &typed, const QString &base) const {
+QString Backend::expand(const QString &typed, const QString &base, const QString &home) const {
     QString path = typed.trimmed();
     if (path.startsWith(QLatin1String("file://")))
         path = QUrl(path).toLocalFile();
     else if (path == QLatin1String("~"))
-        path = m_folders.home;
+        path = home;
     else if (path.startsWith(QLatin1String("~/")))
-        path = m_folders.home + path.mid(1);
+        path = home + path.mid(1);
     else if (!path.startsWith('/'))
         path = Paths::join(base, path);
     return QDir::cleanPath(path);
@@ -205,19 +378,17 @@ int Backend::rename(int side, const QString &name, const QString &newName) {
     if (const FsError bad = LocalFileSystem::checkName(newName); bad.failed())
         return refuse(bad);
     Pane *target = pane(side);
-    const QString folder = target->path();
+    const QString source = target->source(), folder = target->path();
     const QString from = Paths::join(folder, name), to = Paths::join(folder, newName);
-    const auto request = m_local.run<FsError>(
+    const auto request = target->connection()->run<FsError>(
         this, [from, to](FileSystem &fs, const CancelToken &token, RequestId) { return fs.rename(from, to, token); },
-        [this, target, folder, from, to, name, newName](RequestId id, const FsError &error) {
+        [this, target, source, folder, from, to, name, newName](RequestId id, const FsError &error) {
             if (!error.failed()) {
-                if (target->path() == folder)
+                if (target->source() == source && target->path() == folder)
                     target->select(newName);
-                offerUndo({Undo::Rename, {{to, from}}, folder},
+                offerUndo({Undo::Rename, {{to, from}}, folder, source},
                           tr("Renamed %1 to %2.").arg(FileEntry::visibleName(name), FileEntry::visibleName(newName)));
-                for (Pane *pane : {m_left, m_right})
-                    if (pane->path() == folder)
-                        pane->reload();
+                reloadFolder(source, folder);
             }
             emit answered(int(id), error.message);
         });
@@ -228,37 +399,39 @@ int Backend::makeFolder(int side, const QString &name) {
     if (const FsError bad = LocalFileSystem::checkName(name); bad.failed())
         return refuse(bad);
     Pane *target = pane(side);
-    const QString folder = target->path();
+    const QString source = target->source(), folder = target->path();
     const QString path = Paths::join(folder, name);
-    const auto request = m_local.run<FsError>(
+    const auto request = target->connection()->run<FsError>(
         this, [path](FileSystem &fs, const CancelToken &token, RequestId) { return fs.makeFolder(path, token); },
-        [this, target, folder, name](RequestId id, const FsError &error) {
+        [this, target, source, folder, name](RequestId id, const FsError &error) {
             if (!error.failed()) {
-                if (target->path() == folder)
+                if (target->source() == source && target->path() == folder)
                     target->select(name);
-                for (Pane *pane : {m_left, m_right})
-                    if (pane->path() == folder)
-                        pane->reload();
+                reloadFolder(source, folder);
             }
             emit answered(int(id), error.message);
         });
     return int(request.id);
 }
 
-int Backend::goToPath(int side, const QString &typed) {
+int Backend::goToPath(int side, const QString &typed, bool local) {
     Pane *target = pane(side);
-    const QString path = expand(typed, target->path());
-    const auto request = m_local.run<std::pair<FsError, FileEntry>>(
+    // A path from this computer, or one on the server the pane shows.
+    const bool here = local || !target->remote();
+    const QString source = here ? QString() : target->source();
+    const QString base = here && target->remote() ? m_folders.home : target->path();
+    const QString path = expand(typed, base.isEmpty() ? QStringLiteral("/") : base, here ? m_folders.home : target->home());
+    const auto request = connectionFor(source)->run<std::pair<FsError, FileEntry>>(
         this,
         [path](FileSystem &fs, const CancelToken &token, RequestId) {
             FileEntry entry;
             const FsError error = fs.stat(path, entry, token);
             return std::make_pair(error, entry);
         },
-        [this, target, path](RequestId id, const std::pair<FsError, FileEntry> &result) {
+        [this, target, source, path](RequestId id, const std::pair<FsError, FileEntry> &result) {
             const auto &[error, entry] = result;
             if (error.kind == FsError::NotFound) {
-                emit answered(int(id), tr("There's nothing at %1. Check the path.").arg(displayPath(path)));
+                emit answered(int(id), tr("There's nothing at %1. Check the path.").arg(source.isEmpty() ? displayPath(path) : path));
                 return;
             }
             if (error.failed()) {
@@ -266,9 +439,9 @@ int Backend::goToPath(int side, const QString &typed) {
                 return;
             }
             if (entry.isFolder()) {
-                target->open(path);
+                target->openSource(source, path);
             } else {
-                target->open(Paths::parent(path));
+                target->openSource(source, Paths::parent(path));
                 target->select(Paths::name(path));
             }
             emit answered(int(id), QString());
@@ -293,7 +466,7 @@ void Backend::trash(int side, const QStringList &names) {
         [this, folder, paths](RequestId, const std::pair<FsError, QStringList> &result) {
             const auto &[error, trashed] = result;
             if (!trashed.isEmpty()) {
-                Undo undo{Undo::Trash, {}, folder};
+                Undo undo{Undo::Trash, {}, folder, QString()};
                 for (int i = 0; i < trashed.size(); ++i)
                     undo.moves << qMakePair(trashed[i], paths[i]);
                 offerUndo(undo, trashed.size() == 1
@@ -302,10 +475,43 @@ void Backend::trash(int side, const QStringList &names) {
             }
             if (error.failed())
                 emit notice(error.message, true, error.detail);
-            for (Pane *pane : {m_left, m_right})
-                if (pane->path() == folder)
-                    pane->reload();
+            reloadFolder(QString(), folder);
         });
+}
+
+void Backend::remove(int side, const QStringList &names) {
+    if (names.isEmpty())
+        return;
+    Pane *target = pane(side);
+    const QString source = target->source(), folder = target->path();
+    QStringList paths;
+    for (const QString &name : names)
+        paths << Paths::join(folder, name);
+    target->connection()->run<FsError>(
+        this, [paths](FileSystem &fs, const CancelToken &token, RequestId) { return fs.remove(paths, token); },
+        [this, source, folder, names](RequestId, const FsError &error) {
+            if (error.failed())
+                emit notice(error.message, true, error.detail);
+            else
+                emit notice(names.size() == 1 ? tr("Deleted %1.").arg(FileEntry::visibleName(names[0]))
+                                              : tr("Deleted %Ln items.", "", int(names.size())),
+                            false, {});
+            reloadFolder(source, folder);
+        });
+}
+
+int Backend::setPermissions(int side, const QString &name, int mode) {
+    Pane *target = pane(side);
+    const QString source = target->source(), folder = target->path();
+    const QString path = Paths::join(folder, name);
+    const auto request = target->connection()->run<FsError>(
+        this, [path, mode](FileSystem &fs, const CancelToken &token, RequestId) { return fs.setPermissions(path, quint32(mode), token); },
+        [this, source, folder](RequestId id, const FsError &error) {
+            if (!error.failed())
+                reloadFolder(source, folder);
+            emit answered(int(id), error.message);
+        });
+    return int(request.id);
 }
 
 void Backend::undo() {
@@ -314,7 +520,10 @@ void Backend::undo() {
     const Undo undo = *std::exchange(m_undo, std::nullopt);
     m_undoExpiry.stop();
     emit undoableChanged();
-    m_local.run<FsError>(
+    Connection *connection = connectionFor(undo.source);
+    if (!connection)
+        return;
+    connection->run<FsError>(
         this,
         [undo](FileSystem &fs, const CancelToken &token, RequestId) {
             for (const auto &[now, was] : undo.moves) {
@@ -328,7 +537,7 @@ void Backend::undo() {
             if (error.failed())
                 emit notice(error.message, true, error.detail);
             for (Pane *pane : {m_left, m_right}) {
-                if (pane->path() != undo.folder)
+                if (pane->source() != undo.source || pane->path() != undo.folder)
                     continue;
                 // The keyboard goes back to what was put back.
                 pane->select(Paths::name(undo.moves.first().second));
@@ -341,9 +550,12 @@ void Backend::copyLink(int side) {
     const QStringList names = pane(side)->selection();
     if (names.isEmpty())
         return;
+    // A server's sftp:// address, never with a password; a file:// one here.
+    const Server *server = m_servers.find(pane(side)->source());
     QStringList links;
     for (const QString &name : names)
-        links << QString::fromUtf8(QUrl::fromLocalFile(pane(side)->pathOf(name)).toEncoded());
+        links << (server ? server->address(pane(side)->pathOf(name))
+                         : QString::fromUtf8(QUrl::fromLocalFile(pane(side)->pathOf(name)).toEncoded()));
     QGuiApplication::clipboard()->setText(links.join('\n'));
     emit notice(links.size() == 1 ? tr("Copied the link.") : tr("Copied %Ln links.", "", int(links.size())), false, {});
 }
@@ -367,6 +579,10 @@ void Backend::copyText(const QString &text) {
 void Backend::openFile(int side, const QString &name) {
     if (name.isEmpty())
         return;
+    if (pane(side)->remote()) {
+        emit notice(tr("Files on %1 can't be opened from here yet.").arg(pane(side)->sourceName()), false, {});
+        return;
+    }
     if (!opener(QUrl::fromLocalFile(pane(side)->pathOf(name))))
         emit notice(tr("%1 couldn't be opened. Check that an app is set up for this kind of file.")
                         .arg(FileEntry::visibleName(name)),
@@ -375,14 +591,15 @@ void Backend::openFile(int side, const QString &name) {
 
 int Backend::info(int side, const QString &name) {
     const QString path = pane(side)->pathOf(name);
-    const auto request = m_local.run<std::pair<FsError, FileEntry>>(
+    const bool remote = pane(side)->remote();
+    const auto request = pane(side)->connection()->run<std::pair<FsError, FileEntry>>(
         this,
         [path](FileSystem &fs, const CancelToken &token, RequestId) {
             FileEntry entry;
             const FsError error = fs.stat(path, entry, token);
             return std::make_pair(error, entry);
         },
-        [this, path](RequestId id, const std::pair<FsError, FileEntry> &result) {
+        [this, path, remote](RequestId id, const std::pair<FsError, FileEntry> &result) {
             const auto &[error, entry] = result;
             if (error.failed()) {
                 emit infoReady(int(id), {{"error", error.message}, {"detail", error.detail}});
@@ -396,7 +613,7 @@ int Backend::info(int side, const QString &name) {
                                      {"owner", entry.owner},
                                      {"group", entry.group},
                                      {"linkTarget", FileEntry::visibleName(entry.linkTarget)},
-                                     {"path", displayPath(path)},
+                                     {"path", remote ? FileEntry::visibleName(path) : displayPath(path)},
                                      {"folder", entry.isFolder()}});
         });
     return int(request.id);
@@ -407,6 +624,18 @@ void Backend::openArguments(const QStringList &arguments, const QString &directo
         const QUrl url = QUrl::fromUserInput(argument, directory, QUrl::AssumeLocalFile);
         if (url.isLocalFile()) {
             emit openRequested(url.toLocalFile());
+            return;
+        }
+        // sftp://user@host:port/path opens a saved server that matches, or
+        // one for this session. A password in the address is ignored.
+        if (url.scheme() == QLatin1String("sftp") && !url.host().isEmpty()) {
+            Server server;
+            server.host = url.host();
+            server.name = url.host();
+            server.user = url.userName();
+            server.port = url.port(0);
+            const QString path = url.path();
+            emit serverOpenRequested(m_servers.visitorFor(server), path == QLatin1String("/") ? QString() : path);
             return;
         }
         emit notice(tr("Airlift can't open %1 addresses yet.").arg(url.scheme()), true, {});
@@ -435,6 +664,7 @@ void Backend::loadConfig() {
     m_sort.field = SortOrder::Field(std::clamp(sort.value("field").toInt(), 0, 2));
     m_sort.descending = sort.value("descending").toBool();
     m_divider = std::clamp(config.value("divider").toDouble(0.5), 0.2, 0.8);
+    m_servers.load(config.value("servers").toArray());
 }
 
 void Backend::saveConfig() {
@@ -444,15 +674,24 @@ void Backend::saveConfig() {
     const QJsonObject config{{"places", places},
                              {"showHidden", m_showHidden},
                              {"sort", QJsonObject{{"field", int(m_sort.field)}, {"descending", m_sort.descending}}},
-                             {"divider", m_divider}};
+                             {"divider", m_divider},
+                             {"servers", m_servers.toJson()}};
     if (!writePrivate(m_folders.config + "/config.json", config))
         emit notice(tr("Your settings couldn't be saved in %1.").arg(m_folders.config), true, {});
 }
 
 void Backend::saveState() {
     m_stateSave.stop();
-    writePrivate(m_folders.state + "/state.json",
-                 QJsonObject{{"left", m_left->path()}, {"right", m_right->path()}, {"recent", QJsonArray::fromStringList(m_recent)}});
+    QJsonObject state{{"left", m_left->path()}, {"right", m_right->path()}, {"recent", QJsonArray::fromStringList(m_recent)}};
+    // Visitors from an sftp:// address aren't saved, so neither is a pane on one.
+    for (Pane *pane : {m_left, m_right}) {
+        const QString side = pane == m_left ? QStringLiteral("left") : QStringLiteral("right");
+        if (pane->remote() && m_servers.saved(pane->source()))
+            state.insert(side + "Source", pane->source());
+        else if (pane->remote())
+            state.insert(side, m_folders.home);
+    }
+    writePrivate(m_folders.state + "/state.json", state);
 }
 
 // Settings and state are the user's alone, whatever the umask: the folder

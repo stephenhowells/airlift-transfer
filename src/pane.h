@@ -5,15 +5,18 @@
 #include <QObject>
 #include <QTimer>
 #include <QVariantList>
+#include <functional>
+#include <optional>
 
 #include "connection.h"
 #include "filelistmodel.h"
 
-// One file pane: the folder it shows, its back and forward history, the
-// listing on its way, and the row the keyboard is on. A folder already seen
-// shows at once from a small cache while it is listed again; the fresh
-// listing then changes the rows in place. Only the latest listing counts:
-// leaving a folder cancels its listing, and a late answer is dropped.
+// One file pane: the folder it shows, on the local disk or a server (its
+// source), its back and forward history, the listing on its way, and the
+// row the keyboard is on. A folder already seen shows at once from a small
+// cache while it is listed again; the fresh listing then changes the rows
+// in place. Only the latest listing counts: leaving a folder cancels its
+// listing, and a late answer is dropped.
 class Pane : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString path READ path NOTIFY locationChanged)
@@ -35,11 +38,26 @@ class Pane : public QObject {
     Q_PROPERTY(bool canGoForward READ canGoForward NOTIFY historyChanged)
     Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
     Q_PROPERTY(int capabilities READ capabilities NOTIFY capabilitiesChanged)
+    // "" for the local disk, or the id of the server shown.
+    Q_PROPERTY(QString source READ source NOTIFY locationChanged)
+    Q_PROPERTY(bool remote READ remote NOTIFY locationChanged)
+    // The server's name, and its protocol ("SFTP"); empty for the local disk.
+    Q_PROPERTY(QString sourceName READ sourceName NOTIFY locationChanged)
+    Q_PROPERTY(QString protocol READ protocol NOTIFY locationChanged)
 
 public:
-    // `home` is the folder shown as "~"; `watch` follows the folder's
-    // changes as they happen (the local disk).
+    // A place files live, as the backend knows it.
+    struct Source {
+        QString name, protocol;
+        Connection *connection = nullptr;
+    };
+
+    // `connection` serves the local disk; `home` is the folder shown as
+    // "~"; `watch` follows a local folder's changes as they happen.
     Pane(Connection *connection, const QString &home, bool watch, QObject *parent = nullptr);
+
+    // Finds a server by id; empty once it is gone. Set by the backend.
+    std::function<std::optional<Source>(const QString &id)> sources;
 
     QString path() const { return m_path; }
     QString title() const;
@@ -59,8 +77,20 @@ public:
     void setFilter(const QString &filter);
     int capabilities() const { return m_connection->capabilities().flags; }
     Connection *connection() const { return m_connection; }
+    QString source() const { return m_source; }
+    bool remote() const { return !m_source.isEmpty(); }
+    QString sourceName() const { return m_sourceName; }
+    QString protocol() const { return m_protocol; }
+    QString home() const { return remote() ? m_connection->home() : m_home; }
 
+    // A folder in the source shown.
     Q_INVOKABLE void open(const QString &path);
+    // A folder in another source ("" for the local disk); a server with no
+    // path opens at its user's home there.
+    Q_INVOKABLE void openSource(const QString &source, const QString &path = {});
+    // The server shown was changed or let go of: picks up its new
+    // connection, or goes home to the local disk if it is gone.
+    void refreshSource(const QString &source);
     // A folder opens; false for a file, which the window opens in its app.
     Q_INVOKABLE bool openRow(int row);
     Q_INVOKABLE void up();
@@ -95,13 +125,23 @@ signals:
     void capabilitiesChanged();
 
 private:
-    void go(const QString &path, const QString &select);
+    struct Location {
+        QString source, path;
+        bool operator==(const Location &other) const { return source == other.source && path == other.path; }
+    };
+    void go(const Location &location, const QString &select);
+    void push();
+    bool useSource(const QString &source);
+    void findHome();
     void request();
     void setLoading(bool loading, bool settled);
     void setError(const FsError &error);
     void watch();
 
+    Connection *m_local;
     Connection *m_connection;
+    QMetaObject::Connection m_capabilitiesHook;
+    QString m_source, m_sourceName, m_protocol;
     QString m_home;
     bool m_watching;
     QString m_path;
@@ -116,15 +156,15 @@ private:
     bool m_loading = false;
     bool m_settled = false;
     FsError m_error;
-    QStringList m_back, m_forward;
+    QList<Location> m_back, m_forward;
 
     Connection::Request m_request;
     FileEntries m_incoming;
     // A slow listing shows what has arrived so far, now and then.
     QTimer m_partial;
     QTimer m_slow;
-    // Recent folders' listings, newest last.
-    QList<QPair<QString, FileEntries>> m_cache;
+    // Recent folders' listings, newest last, by source and path.
+    QList<QPair<Location, FileEntries>> m_cache;
     QFileSystemWatcher m_watcher;
     QTimer m_changed;
 };

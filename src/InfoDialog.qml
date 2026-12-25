@@ -11,7 +11,9 @@ Dialog {
     readonly property int ui: Math.round(theme.textSize * 1.17)
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     property var details: ({})
+    property bool canChangePermissions: false
     signal showDetails(string message, string detail)
+    signal changePermissions()
 
     function show(details) {
         if (details.error) {
@@ -73,7 +75,7 @@ Dialog {
         font.weight: Font.DemiBold
         background: null
     }
-    onOpened: closeButton.forceActiveFocus()
+    onAboutToShow: closeButton.forceActiveFocus()
 
     ColumnLayout {
         anchors.left: parent.left
@@ -121,6 +123,14 @@ Dialog {
             Layout.fillWidth: true
             Item { Layout.fillWidth: true }
             Button {
+                objectName: "infoPermissions"
+                visible: dialog.canChangePermissions
+                text: qsTr("Permissions…")
+                flat: true
+                Material.roundedScale: theme.corner
+                onClicked: dialog.changePermissions()
+            }
+            Button {
                 id: closeButton
                 text: qsTr("Close")
                 flat: true
@@ -128,6 +138,13 @@ Dialog {
                 onClicked: dialog.close()
                 Keys.onReturnPressed: dialog.close()
                 Keys.onEnterPressed: dialog.close()
+                // P opens Permissions…, where the item allows it.
+                Keys.onPressed: (event) => {
+                    if (event.key === Qt.Key_P && event.modifiers === Qt.NoModifier && dialog.canChangePermissions) {
+                        event.accepted = true
+                        dialog.changePermissions()
+                    }
+                }
             }
         }
     }

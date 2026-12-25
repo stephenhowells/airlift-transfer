@@ -8,8 +8,8 @@ constexpr int CacheSize = 16;
 } // namespace
 
 Pane::Pane(Connection *connection, const QString &home, bool watch, QObject *parent)
-    : QObject(parent), m_connection(connection), m_home(home), m_watching(watch) {
-    connect(m_connection, &Connection::capabilitiesChanged, this, &Pane::capabilitiesChanged);
+    : QObject(parent), m_local(connection), m_connection(connection), m_home(home), m_watching(watch) {
+    m_capabilitiesHook = connect(m_connection, &Connection::capabilitiesChanged, this, &Pane::capabilitiesChanged);
 
     // After each listing, sort or filter, the keyboard stays on the same
     // name, or lands on the one asked for, or stays near where it was.
@@ -50,6 +50,8 @@ Pane::Pane(Connection *connection, const QString &home, bool watch, QObject *par
 }
 
 QString Pane::title() const {
+    if (remote())
+        return m_path.isEmpty() || m_path == QLatin1String("/") ? m_sourceName : FileEntry::visibleName(Paths::name(m_path));
     if (m_path == m_home)
         return tr("Home");
     return Paths::name(m_path);
@@ -57,6 +59,16 @@ QString Pane::title() const {
 
 QVariantList Pane::crumbs() const {
     QVariantList crumbs;
+    // A server's path reads from its name: "web-01 / var / www".
+    if (remote()) {
+        crumbs << QVariantMap{{"name", m_sourceName}, {"path", QStringLiteral("/")}};
+        QString path;
+        for (const QString &name : m_path.split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
+            path += QLatin1Char('/') + name;
+            crumbs << QVariantMap{{"name", FileEntry::visibleName(name)}, {"path", path}};
+        }
+        return crumbs;
+    }
     QString base, rest;
     if (m_path == m_home || m_path.startsWith(m_home + QLatin1Char('/'))) {
         crumbs << QVariantMap{{"name", QStringLiteral("~")}, {"path", m_home}};
@@ -112,12 +124,17 @@ void Pane::open(const QString &path) {
         reload();
         return;
     }
-    if (!m_path.isEmpty()) {
-        m_back << m_path;
-        m_forward.clear();
-        emit historyChanged();
+    push();
+    go({m_source, clean}, {});
+}
+
+void Pane::openSource(const QString &source, const QString &path) {
+    if (source == m_source && !path.isEmpty()) {
+        open(path);
+        return;
     }
-    go(clean, {});
+    push();
+    go({source, source.isEmpty() && path.isEmpty() ? m_home : path.isEmpty() ? QString() : QDir::cleanPath(path)}, {});
 }
 
 bool Pane::openRow(int row) {
@@ -127,44 +144,109 @@ bool Pane::openRow(int row) {
     return true;
 }
 
+// The folder being left joins the back history; a server whose home isn't
+// known yet has nowhere to come back to.
+void Pane::push() {
+    if (m_path.isEmpty())
+        return;
+    m_back << Location{m_source, m_path};
+    m_forward.clear();
+    emit historyChanged();
+}
+
 void Pane::up() {
     if (m_path == QLatin1String("/") || m_path.isEmpty())
         return;
-    m_back << m_path;
-    m_forward.clear();
-    emit historyChanged();
+    push();
     // The keyboard lands on the folder just left.
-    go(Paths::parent(m_path), Paths::name(m_path));
+    go({m_source, Paths::parent(m_path)}, Paths::name(m_path));
 }
 
 void Pane::back() {
     if (m_back.isEmpty())
         return;
-    m_forward << m_path;
-    const QString path = m_back.takeLast();
+    if (!m_path.isEmpty())
+        m_forward << Location{m_source, m_path};
+    const Location location = m_back.takeLast();
     emit historyChanged();
-    go(path, m_path.startsWith(path + QLatin1Char('/')) ? m_path.mid(path.size() + 1).section('/', 0, 0) : QString());
+    const bool parent = location.source == m_source && m_path.startsWith(location.path + QLatin1Char('/'));
+    go(location, parent ? m_path.mid(location.path.size() + 1).section('/', 0, 0) : QString());
 }
 
 void Pane::forward() {
     if (m_forward.isEmpty())
         return;
-    m_back << m_path;
-    const QString path = m_forward.takeLast();
+    if (!m_path.isEmpty())
+        m_back << Location{m_source, m_path};
+    const Location location = m_forward.takeLast();
     emit historyChanged();
-    go(path, {});
+    go(location, {});
 }
 
-void Pane::go(const QString &path, const QString &select) {
+// Takes the connection of another source; false if it is gone.
+bool Pane::useSource(const QString &source) {
+    std::optional<Source> found;
+    if (source.isEmpty())
+        found = Source{{}, {}, m_local};
+    else if (sources)
+        found = sources(source);
+    if (!found)
+        return false;
+    m_source = source;
+    m_sourceName = found->name;
+    m_protocol = found->protocol;
+    if (found->connection != m_connection) {
+        disconnect(m_capabilitiesHook);
+        m_connection = found->connection;
+        m_capabilitiesHook = connect(m_connection, &Connection::capabilitiesChanged, this, &Pane::capabilitiesChanged);
+        emit capabilitiesChanged();
+    }
+    if (remote() && !m_watcher.directories().isEmpty())
+        m_watcher.removePaths(m_watcher.directories());
+    return true;
+}
+
+void Pane::refreshSource(const QString &source) {
+    if (source.isEmpty() || source != m_source)
+        return;
+    m_request.token.cancel();
+    m_cache.removeIf([&](const auto &entry) { return entry.first.source == source; });
+    m_shownPath.clear();
+    const std::optional<Source> found = sources ? sources(source) : std::nullopt;
+    if (!found) {
+        // Gone: home to this computer, and nothing in the history leads back.
+        m_back.removeIf([&](const Location &location) { return location.source == source; });
+        m_forward.removeIf([&](const Location &location) { return location.source == source; });
+        emit historyChanged();
+        m_path.clear();
+        go({QString(), m_home}, {});
+        return;
+    }
+    useSource(source);
+    emit locationChanged();
+    setError({});
+    reload();
+}
+
+void Pane::go(const Location &wanted, const QString &select) {
     m_request.token.cancel();
     // What the last folder showed is kept, to show at once next time.
     if (!m_path.isEmpty() && m_shownPath == m_path && !m_error.failed()) {
-        m_cache.removeIf([this](const auto &entry) { return entry.first == m_path; });
-        m_cache.append({m_path, m_model.entries()});
+        const Location here{m_source, m_path};
+        m_cache.removeIf([&](const auto &entry) { return entry.first == here; });
+        m_cache.append({here, m_model.entries()});
         while (m_cache.size() > CacheSize)
             m_cache.removeFirst();
     }
-    m_path = path;
+    Location location = wanted;
+    if (location.source != m_source && !useSource(location.source)) {
+        useSource(QString());
+        location = {QString(), m_home};
+    }
+    // A server's home, once it has said where that is.
+    if (location.path.isEmpty())
+        location.path = m_connection->home();
+    m_path = location.path;
     m_wanted = select;
     m_currentName.clear();
     m_current = -1;
@@ -174,23 +256,47 @@ void Pane::go(const QString &path, const QString &select) {
         emit filterChanged();
     }
     setError({});
-    const auto cached = std::find_if(m_cache.cbegin(), m_cache.cend(), [&](const auto &entry) { return entry.first == path; });
-    if (cached != m_cache.cend()) {
+    const auto cached = std::find_if(m_cache.cbegin(), m_cache.cend(), [&](const auto &entry) { return entry.first == location; });
+    if (!m_path.isEmpty() && cached != m_cache.cend()) {
         m_model.setEntries(cached->second, false);
-        m_shownPath = path;
+        m_shownPath = m_path;
     } else {
         m_model.clear();
         m_shownPath.clear();
     }
-    setLoading(false, cached != m_cache.cend());
+    setLoading(false, !m_path.isEmpty() && cached != m_cache.cend());
     emit locationChanged();
     emit currentChanged();
-    request();
+    if (m_path.isEmpty())
+        findHome();
+    else
+        request();
+}
+
+// Connects to the server, which says where its user's home is.
+void Pane::findHome() {
+    m_partial.stop();
+    m_slow.start();
+    m_request = m_connection->run<FsError>(
+        this, [](FileSystem &fileSystem, const CancelToken &token, RequestId) { return fileSystem.connect(token); },
+        [this](RequestId id, const FsError &error) {
+            if (id != m_request.id || error.kind == FsError::Cancelled)
+                return;
+            m_slow.stop();
+            if (error.failed()) {
+                setError(error);
+                setLoading(false, true);
+                return;
+            }
+            go({m_source, m_connection->home()}, m_wanted);
+        });
 }
 
 void Pane::reload() {
     if (!m_path.isEmpty())
         request();
+    else if (remote())
+        findHome();
 }
 
 void Pane::request() {
@@ -229,7 +335,7 @@ void Pane::request() {
 // Watched once it has been read, so a folder that can't be read isn't.
 void Pane::watch() {
     const QStringList watched = m_watcher.directories();
-    if (!m_watching || watched == QStringList{m_path})
+    if (!m_watching || remote() || watched == QStringList{m_path})
         return;
     if (!watched.isEmpty())
         m_watcher.removePaths(watched);

@@ -8,12 +8,15 @@
 #include <functional>
 
 #include "connection.h"
+#include "filepicker.h"
 #include "pane.h"
+#include "serverlibrary.h"
 
 // The app's state and every action, exposed to QML as `backend`: the two
-// panes, the places in the sidebar, the settings, and the file actions,
-// with Z to undo the last rename or trash for a few seconds. Every action
-// reports how it went through notice() or answered(), never silently.
+// panes, the places and servers in the sidebar, the settings, and the file
+// actions, each on the connection of the pane it is for, with Z to undo
+// the last rename or trash for a few seconds. Every action reports how it
+// went through notice() or answered(), never silently.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(Pane *left READ left CONSTANT)
@@ -26,6 +29,13 @@ class Backend : public QObject {
     // The share of the two panes' width the left one takes.
     Q_PROPERTY(double divider READ divider WRITE setDivider NOTIFY dividerChanged)
     Q_PROPERTY(bool undoable READ undoable NOTIFY undoableChanged)
+    // Each {id, name, folder, detail, connected}.
+    Q_PROPERTY(QVariantList servers READ servers NOTIFY serversChanged)
+    // The places, then the servers by folder: each {kind: "place" or
+    // "server", section, name, icon, path or id, connected}.
+    Q_PROPERTY(QVariantList sidebarItems READ sidebarItems NOTIFY sidebarChanged)
+    // Asks while a server signs in: host keys, passwords, codes.
+    Q_PROPERTY(Prompter *prompter READ prompter CONSTANT)
 
 public:
     // Where settings and state are kept, and the folder shown as "~"; the
@@ -33,7 +43,13 @@ public:
     struct Folders {
         QString config, state, home;
     };
-    explicit Backend(Folders folders = {}, QObject *parent = nullptr);
+    // Where SSH looks for keys and known hosts, and where secrets go; the
+    // tests pass a folder of their own and a store in memory.
+    struct Ssh {
+        SshSettings settings;
+        std::shared_ptr<SecretStore> secrets;
+    };
+    explicit Backend(Folders folders = {}, Ssh ssh = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     Pane *left() { return m_left; }
@@ -47,6 +63,10 @@ public:
     double divider() const { return m_divider; }
     void setDivider(double divider);
     bool undoable() const { return m_undo.has_value(); }
+    QVariantList servers() const;
+    QVariantList sidebarItems() const;
+    Prompter *prompter() { return m_servers.prompter(); }
+    ServerLibrary *serverLibrary() { return &m_servers; }
 
     // Opens a file in the desktop's app for it; tests put a fake here.
     std::function<bool(const QUrl &)> opener;
@@ -59,14 +79,39 @@ public:
     Q_INVOKABLE void setSortField(int field);
     Q_INVOKABLE void setSortDescending(bool descending);
 
+    // A local folder, from the sidebar or Go to, in the pane on `side`.
+    Q_INVOKABLE void openPlace(int side, const QString &path);
+    // What Go to picked: a place's path, or "server:<id>".
+    Q_INVOKABLE void goTo(int side, const QString &value);
+    Q_INVOKABLE void openServer(int side, const QString &id, const QString &path = {});
+    // The Host aliases in ~/.ssh/config, for the new-server form.
+    Q_INVOKABLE QStringList sshHosts() const;
+    // The form's fields for a server, to edit it.
+    Q_INVOKABLE QVariantMap serverForm(const QString &id) const;
+    // Saves the form (a new server if it has no id): {id} when saved, or
+    // {problem} saying what to fix. A password typed goes to the keyring.
+    Q_INVOKABLE QVariantMap saveServer(const QVariantMap &form);
+    Q_INVOKABLE void removeServer(const QString &id);
+    Q_INVOKABLE void disconnectServer(const QString &id);
+    // The desktop's file chooser; answers with keyFileChosen(path).
+    Q_INVOKABLE void chooseKeyFile();
+    // Tests put a fake here before choosing.
+    void setFilePicker(std::unique_ptr<FilePicker> picker);
+
     // Each answers with answered(request, error), error empty when it worked.
     Q_INVOKABLE int rename(int side, const QString &name, const QString &newName);
     Q_INVOKABLE int makeFolder(int side, const QString &name);
     // A folder typed in (Ctrl+L): "~", "~/Code", a path from the folder
     // shown, or a file:// address. A file opens its folder with it selected.
-    Q_INVOKABLE int goToPath(int side, const QString &typed);
+    // `local`: a path from this computer (a second launch), whatever the
+    // pane shows.
+    Q_INVOKABLE int goToPath(int side, const QString &typed, bool local = false);
     // Moves the names to the trash, offering Z to put them back.
     Q_INVOKABLE void trash(int side, const QStringList &names);
+    // Deletes the names for good, where there is no trash (a server).
+    Q_INVOKABLE void remove(int side, const QStringList &names);
+    // Answers with answered(request, error).
+    Q_INVOKABLE int setPermissions(int side, const QString &name, int mode);
     Q_INVOKABLE void undo();
     // The file:// links, or the paths, of what is selected, to the clipboard.
     Q_INVOKABLE void copyLink(int side);
@@ -98,6 +143,12 @@ signals:
     void infoReady(int request, const QVariantMap &info);
     // A launch asked to show this folder, in the pane with the keyboard.
     void openRequested(const QString &path);
+    // A launch asked to show a folder on a server (an sftp:// address).
+    void serverOpenRequested(const QString &id, const QString &path);
+    void serversChanged();
+    void sidebarChanged();
+    // As ~/… when it is in the home folder.
+    void keyFileChosen(const QString &path);
 
 private:
     struct Place {
@@ -108,9 +159,14 @@ private:
         // Where each item is now, and where it was.
         QList<QPair<QString, QString>> moves;
         QString folder;
+        // "" for the local disk, or the server renamed on.
+        QString source;
     };
 
-    QString expand(const QString &typed, const QString &base) const;
+    QString expand(const QString &typed, const QString &base, const QString &home) const;
+    // The connection a source's requests go to; null for a server now gone.
+    Connection *connectionFor(const QString &source);
+    void reloadFolder(const QString &source, const QString &folder);
     int refuse(const FsError &error);
     void offerUndo(Undo undo, const QString &text);
     void loadConfig();
@@ -119,7 +175,10 @@ private:
     bool writePrivate(const QString &path, const QJsonObject &object) const;
 
     Folders m_folders;
+    QString m_sshConfig;
     Connection m_local;
+    ServerLibrary m_servers;
+    std::unique_ptr<FilePicker> m_picker;
     Pane *m_left = nullptr;
     Pane *m_right = nullptr;
     QList<Place> m_places;

@@ -47,8 +47,13 @@ ApplicationWindow {
     // Single-key shortcuts are off while a field has the keyboard or a
     // dialog, menu or picker is up, so typing a letter never triggers one.
     readonly property bool typing: (win.activeFocusItem instanceof TextInput) || confirm.visible || help.visible
-                                   || optionsMenu.visible || rowMenu.visible || placeMenu.visible
+                                   || optionsMenu.visible || rowMenu.visible || placeMenu.visible || serverMenu.visible
                                    || nameDialog.visible || picker.visible || info.visible || details.visible
+                                   || serverDialog.visible || signIn.visible || permissions.visible
+
+    // What a pane's file system can do (Capabilities in filesystem.h).
+    readonly property int canChangePermissions: 2
+    readonly property int canTrash: 512
 
     // "Today" moves on when the window comes forward.
     onActiveChanged: if (win.active) {
@@ -77,15 +82,40 @@ ApplicationWindow {
             backend.openFile(win.side, win.focused.model.nameAt(row))
     }
 
-    function askTrash() {
+    // Local items go to the trash, with Z to bring them back; a server has
+    // no trash, so the question says the delete is for good.
+    function askDelete() {
         const names = win.focused.selection()
         if (names.length === 0)
             return
         const side = win.side
-        confirm.ask(names.length === 1 ? qsTr("Move %1 to the trash?").arg(win.focusedView.shownName(names[0]))
-                                       : qsTr("Move %Ln items to the trash?", "", names.length),
-                    qsTr("You can put them back with Z for a few seconds, or later from the trash."),
-                    qsTr("Move to Trash"), () => backend.trash(side, names))
+        if (win.focused.capabilities & win.canTrash) {
+            confirm.ask(names.length === 1 ? qsTr("Move %1 to the trash?").arg(win.focusedView.shownName(names[0]))
+                                           : qsTr("Move %Ln items to the trash?", "", names.length),
+                        qsTr("You can put them back with Z for a few seconds, or later from the trash."),
+                        qsTr("Move to Trash"), () => backend.trash(side, names))
+            return
+        }
+        confirm.ask(names.length === 1 ? qsTr("Delete %1 for good?").arg(win.focusedView.shownName(names[0]))
+                                       : qsTr("Delete %Ln items for good?", "", names.length),
+                    qsTr("%1 has no trash, so this can't be undone. Folders go with everything in them.").arg(win.focused.sourceName),
+                    qsTr("Delete"), () => backend.remove(side, names))
+    }
+
+    function changePermissions() {
+        const row = win.focused.currentIndex
+        if (row < 0 || !(win.focused.capabilities & win.canChangePermissions))
+            return
+        permissions.ask(win.side, win.focused.model.nameAt(row), win.focused.model.modeAt(row), win.focused.model.isFolder(row))
+    }
+
+    function askRemoveServer(id) {
+        const server = backend.servers.find((s) => s.id === id)
+        if (!server)
+            return
+        confirm.ask(qsTr("Remove %1?").arg(server.name),
+                    qsTr("Its saved password goes from your keyring too. Nothing on the server changes."),
+                    qsTr("Remove"), () => backend.removeServer(id))
     }
 
     function rename() {
@@ -122,7 +152,7 @@ ApplicationWindow {
             info.request = backend.info(win.side, name)
     }
 
-    // Every place and recent folder, to go to by typing part of its name.
+    // Every place, server and recent folder, to go to by typing part of its name.
     function goTo() {
         picker.show(backend.goToItems(), qsTr("Go to"), qsTr("No places yet."))
     }
@@ -191,7 +221,8 @@ ApplicationWindow {
     Shortcut { sequence: "I"; enabled: !win.typing; onActivated: win.showInfo() }
     Shortcut { sequence: "F2"; enabled: !win.typing; onActivated: win.rename() }
     Shortcut { sequence: "Shift+N"; enabled: !win.typing; onActivated: win.newFolder() }
-    Shortcut { sequence: "Delete"; enabled: !win.typing; onActivated: win.askTrash() }
+    Shortcut { sequence: "Delete"; enabled: !win.typing; onActivated: win.askDelete() }
+    Shortcut { sequence: "N"; enabled: !win.typing; onActivated: serverDialog.create() }
     Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.copyLink(win.side) }
     Shortcut { sequence: "Shift+C"; enabled: !win.typing; onActivated: backend.copyPath(win.side) }
     Shortcut { sequence: "/"; enabled: !win.typing; onActivated: win.focusedView.openFilter() }
@@ -269,12 +300,14 @@ ApplicationWindow {
             }
             leftPane.answered(request, error)
             rightPane.answered(request, error)
+            permissions.answered(request, error)
         }
         function onInfoReady(request, details) {
             if (request === info.request)
                 info.show(details)
         }
         function onOpenRequested(path) { win.focusedView.goTo(path) }
+        function onServerOpenRequested(id, path) { backend.openServer(win.side, id, path) }
     }
 
     // Right-to-left languages mirror the window; the Translator sets the
@@ -293,9 +326,13 @@ ApplicationWindow {
             anchors.left: parent.left
             width: win.shown === 3 ? win.sidebarWidth : 0
             visible: width > 0
+            currentSource: win.focused.source
             currentPath: win.focused.path
-            onPlaceChosen: (path) => win.focused.open(path)
+            onPlaceChosen: (path) => backend.openPlace(win.side, path)
+            onServerChosen: (id) => backend.openServer(win.side, id)
             onPlaceMenuRequested: (path, at) => placeMenu.show(path, at)
+            onServerMenuRequested: (id, at) => serverMenu.show(id, at)
+            onAddServerRequested: serverDialog.create()
             onOptionsRequested: win.openOptions()
             Behavior on width { enabled: win.shown > 1; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         }
@@ -471,10 +508,20 @@ ApplicationWindow {
     AirliftMenu {
         id: optionsMenu
         objectName: "optionsMenu"
+        AirliftMenuItem { text: qsTr("New Server…"); onTriggered: serverDialog.create() }
         AirliftMenuItem {
+            // Places are this computer's folders.
             readonly property bool pinned: backend.places.some((place) => place.path === win.focused.path)
+            visible: !win.focused.remote
+            height: visible ? implicitHeight : 0
             text: pinned ? qsTr("Unpin This Folder") : qsTr("Pin This Folder")
             onTriggered: pinned ? backend.unpin(win.focused.path) : backend.pin(win.side)
+        }
+        AirliftMenuItem {
+            visible: win.focused.remote
+            height: visible ? implicitHeight : 0
+            text: qsTr("Edit This Server…")
+            onTriggered: serverDialog.edit(win.focused.source)
         }
         AirliftMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
         AirliftMenuItem { text: qsTr("Go to Folder…"); onTriggered: win.focusedView.openPath() }
@@ -525,8 +572,17 @@ ApplicationWindow {
         AirliftMenuItem { text: qsTr("Copy Link"); onTriggered: backend.copyLink(rowMenu.side) }
         AirliftMenuItem { text: qsTr("Copy Path"); onTriggered: backend.copyPath(rowMenu.side) }
         AirliftSeparator {}
+        AirliftMenuItem {
+            text: qsTr("Permissions…")
+            enabled: !rowMenu.many && (win.focused.capabilities & win.canChangePermissions)
+            onTriggered: win.changePermissions()
+        }
+        AirliftSeparator {}
         AirliftMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
-        AirliftMenuItem { text: qsTr("Move to Trash…"); onTriggered: win.askTrash() }
+        AirliftMenuItem {
+            text: (win.focused.capabilities & win.canTrash) ? qsTr("Move to Trash…") : qsTr("Delete…")
+            onTriggered: win.askDelete()
+        }
     }
 
     AirliftMenu {
@@ -537,8 +593,25 @@ ApplicationWindow {
             placeMenu.path = path
             win.popupAt(placeMenu, at)
         }
-        AirliftMenuItem { text: qsTr("Open in the Other Pane"); onTriggered: { win.otherPane(); win.focused.open(placeMenu.path) } }
+        AirliftMenuItem { text: qsTr("Open in the Other Pane"); onTriggered: { win.otherPane(); backend.openPlace(win.side, placeMenu.path) } }
         AirliftMenuItem { text: qsTr("Remove from Places"); onTriggered: backend.unpin(placeMenu.path) }
+    }
+
+    AirliftMenu {
+        id: serverMenu
+        objectName: "serverMenu"
+        property string serverId
+        readonly property bool connected: backend.servers.some((s) => s.id === serverMenu.serverId && s.connected)
+        function show(id, at) {
+            serverMenu.serverId = id
+            win.popupAt(serverMenu, at)
+        }
+        AirliftMenuItem { text: qsTr("Open"); onTriggered: backend.openServer(win.side, serverMenu.serverId) }
+        AirliftMenuItem { text: qsTr("Open in the Other Pane"); onTriggered: { win.otherPane(); backend.openServer(win.side, serverMenu.serverId) } }
+        AirliftSeparator {}
+        AirliftMenuItem { text: qsTr("Edit…"); onTriggered: serverDialog.edit(serverMenu.serverId) }
+        AirliftMenuItem { text: qsTr("Disconnect"); enabled: serverMenu.connected; onTriggered: backend.disconnectServer(serverMenu.serverId) }
+        AirliftMenuItem { text: qsTr("Remove…"); onTriggered: win.askRemoveServer(serverMenu.serverId) }
     }
 
     ConfirmDialog { id: confirm; objectName: "confirm" }
@@ -552,13 +625,23 @@ ApplicationWindow {
     PickerDialog {
         id: picker
         objectName: "picker"
-        onPicked: (item) => win.focused.open(item.value)
+        onPicked: (item) => backend.goTo(win.side, item.value)
     }
     InfoDialog {
         id: info
         objectName: "info"
         property int request: -1
+        canChangePermissions: (win.focused.capabilities & win.canChangePermissions) !== 0
         onShowDetails: (message, detail) => win.showDetails(message, detail)
+        onChangePermissions: { info.close(); win.changePermissions() }
     }
+    ServerDialog {
+        id: serverDialog
+        objectName: "serverDialog"
+        // A new server opens where the keyboard is.
+        onSaved: (id, added) => { if (added) backend.openServer(win.side, id) }
+    }
+    SignInDialog { id: signIn; objectName: "signIn" }
+    PermissionsDialog { id: permissions; objectName: "permissions" }
     DetailsDialog { id: details; objectName: "details" }
 }

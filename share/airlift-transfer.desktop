@@ -7,3 +7,5 @@ Icon=airlift-transfer
 Terminal=false
 Categories=Network;FileTransfer;Utility;
 StartupWMClass=airlift-transfer
+# Offered for sftp:// links; Airlift never makes itself the default.
+MimeType=x-scheme-handler/sftp;
