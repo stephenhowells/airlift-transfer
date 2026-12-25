@@ -44,6 +44,9 @@ struct Capabilities {
         // Renaming a folder is one quick step, not a copy of everything in it.
         CheapFolderRename = 1 << 11,
         AtomicWrite = 1 << 12,
+        // No checksum to compare (SFTP against OpenSSH, FTP), so a file
+        // sent to or from here is checked by its size alone.
+        SizeOnly = 1 << 13,
     };
     int flags = 0;
     bool has(Flag flag) const { return flags & flag; }

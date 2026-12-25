@@ -1236,6 +1236,8 @@ private slots:
         QTemporaryDir site;
         QDir().mkpath(site.filePath("root/home/ana/www"));
         write(site.filePath("root/home/ana/notes.md"), "notes\n");
+        write(site.filePath("root/home/ana/www/index.html"), "<h1>hi</h1>\n");
+        write(site.filePath("root/home/ana/www/app.css"), "body {}\n");
         const QJsonObject users{{"user", "ana"}, {"password", "s3cret"}};
         FakeFtp fake({{"root", site.filePath("root")}, {"home", "/home/ana"}, {"users", QJsonArray{users}}, {"tls", "explicit"}},
                      QFINDTESTDATA("fakeftp.py"));
@@ -1282,6 +1284,16 @@ private slots:
         QCOMPARE(left->protocol(), QString("FTPS"));
         QVERIFY(fake.commands("PASS").first()["tls"].toBool());
         QTRY_COMPARE(w.backend->serverForm(id).value("pinFingerprint").toString(), fingerprint);
+
+        // FTP has no checksum: the batch's message says so, once.
+        QTRY_VERIFY(!signIn->property("visible").toBool());
+        left->setCurrentIndex(left->model()->find("www"));
+        QTest::keyClick(window, Qt::Key_T);
+        const QString here = w.backend->right()->path();
+        QTRY_VERIFY(QFile::exists(here + "/www/index.html") && QFile::exists(here + "/www/app.css"));
+        auto *strip = item(window->contentItem(), "transferText");
+        QTRY_VERIFY2(strip->property("text").toString().startsWith("Sent 2 items to "), qPrintable(strip->property("text").toString()));
+        QCOMPARE(strip->property("text").toString().count("Checked by size only: the server has no checksum to compare."), 1);
 
         // Plain FTP, when chosen: the form warns, and the pane says so.
         FakeFtp plain({{"root", site.filePath("root")}, {"home", "/home/ana"}, {"users", QJsonArray{users}}, {"tls", "none"}},
@@ -1627,6 +1639,7 @@ private slots:
         send.plan.destPath = dir.filePath("to/report.pdf");
         const TransferOutcome out = send.run();
         QCOMPARE(out.result, TransferOutcome::Done);
+        QVERIFY2(out.notes.isEmpty(), qPrintable(out.notes.join(" ")));
         QCOMPARE(sha256(dir.filePath("to/report.pdf")), sha256(dir.filePath("report.pdf")));
         QCOMPARE(QFileInfo(dir.filePath("to/report.pdf")).lastModified(), then);
         QCOMPARE(QDir(dir.filePath("to")).entryList(QDir::Files | QDir::Hidden), QStringList({"report.pdf"}));

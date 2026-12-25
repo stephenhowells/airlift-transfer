@@ -387,3 +387,5 @@ shot ftp-certificate 1280x800 "" "" "" ftp_new_certificate
 shot new-ftp 1280x800 "N Shift+Tab Shift+Tab Shift+Tab Space f i l e s . l i n d q v i s t . s e" "" "" with_ftp
 shot new-ftp-plain 1280x800 "N Shift+Tab Shift+Tab Shift+Tab Space Tab Tab Tab Tab Tab Space Tab" "" "" with_ftp
 shot edit-ftp 1280x800 "O Down Down Down Return" "" "" with_ftp
+shot ftp-sent 1280x800 "End T" "" "" with_ftp
+shot ftp-sent-tile 640x460 "End T" "" "" with_ftp

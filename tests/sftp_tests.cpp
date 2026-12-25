@@ -247,6 +247,8 @@ private slots:
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
         QVERIFY(out.resumedFrom > 0);
         QCOMPARE(sha256(local + "/back.mp4"), sha256(local + "/hero.mp4"));
+        // OpenSSH offers no checksum, and the details say so.
+        QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
 
         writeFile(remote + "/old.mp4", "the old one\n");
         Send replace;

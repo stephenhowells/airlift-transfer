@@ -491,6 +491,9 @@ void TransferEngine::finished(Job *j, const TransferOutcome &out) {
         case TransferOutcome::Skipped: {
             if (out.result == TransferOutcome::Done) {
                 ++batch.sent;
+                for (const QString &note : out.notes)
+                    if (!batch.notes.contains(note))
+                        batch.notes << note;
                 const QString folder = Paths::parent(out.finalPath);
                 m_landed << Landed{j->dest, folder, Paths::name(out.finalPath), false, j->size, now() + SettleMs};
                 emit folderChanged(j->dest, folder);
@@ -627,6 +630,8 @@ void TransferEngine::finishBatch(const QString &id) {
         text = tr("Sent %Ln items to %1.", "", batch.sent).arg(to);
     else
         text = tr("Nothing to send: everything was already at %1.").arg(to);
+    for (const QString &note : batch.notes)
+        text += QLatin1Char(' ') + note;
     emit batchFinished(text, batch.failed > 0);
 }
 

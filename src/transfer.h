@@ -43,7 +43,9 @@ struct TransferOutcome {
     // Both sides of a conflict, for the question.
     FileEntry source, existing;
     QString finalPath;
-    QString note;
+    // What the batch's message should add about how it went, one
+    // sentence or two each, so a batch can say each only once.
+    QStringList notes;
     // What to carry on from next time, when it stopped or failed partway.
     QString partial;
     qint64 checkpoint = 0;

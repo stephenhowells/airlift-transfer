@@ -113,6 +113,9 @@ private:
         ConflictChoice conflict = ConflictChoice::Ask;
         int sent = 0, failed = 0, items = 0;
         QString firstName;
+        // Each note a finished item had, once: a finished item leaves the
+        // list, so its notes are said in the batch's message.
+        QStringList notes;
     };
 
     Job *job(int row) const { return row >= 0 && row < int(m_jobs.size()) ? m_jobs[size_t(row)].get() : nullptr; }

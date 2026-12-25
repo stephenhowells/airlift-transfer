@@ -213,11 +213,11 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
     out.finalPath = target;
     out.partial.clear();
     out.checkpoint = sent;
-    out.note = writer->note();
+    if (!writer->note().isEmpty())
+        out.notes << writer->note();
     if (renamed)
-        out.note += (out.note.isEmpty() ? QString() : QStringLiteral(" "))
-                  + Transfer::tr("Named %1, because an item named %2 appeared meanwhile.")
-                        .arg(FileEntry::visibleName(Paths::name(target)), FileEntry::visibleName(Paths::name(plan.destPath)));
+        out.notes << Transfer::tr("Named %1, because an item named %2 appeared meanwhile.")
+                         .arg(FileEntry::visibleName(Paths::name(target)), FileEntry::visibleName(Paths::name(plan.destPath)));
     // Only a regular file's size can be checked: a link may point elsewhere.
     if (arrived.type == FileEntry::File && arrived.size != sent) {
         out.result = TransferOutcome::Failed;
@@ -260,8 +260,13 @@ TransferOutcome runTransfer(FileSystem &source, FileSystem &dest, const Transfer
         direct.checkpoint = 0;
         out = attempt(source, dest, direct, progress, checkpoint, token, true);
         if (out.result == TransferOutcome::Done)
-            out.note = Transfer::tr("Written directly: the server wouldn't rename the finished file into place.");
+            out.notes = QStringList{Transfer::tr("Written directly: the server wouldn't rename the finished file into place.")};
     }
+    // Say so where the size was the only check, so a missing checksum
+    // isn't mistaken for one that passed.
+    if (out.result == TransferOutcome::Done
+        && (source.capabilities().has(Capabilities::SizeOnly) || dest.capabilities().has(Capabilities::SizeOnly)))
+        out.notes << Transfer::tr("Checked by size only: the server has no checksum to compare.");
     return out;
 }
 

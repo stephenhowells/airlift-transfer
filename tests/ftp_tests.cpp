@@ -795,6 +795,7 @@ private slots:
         out = send(*connection, down, false);
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message));
         QCOMPARE(sha256(readFile(local + "/back.bin")), sha256(data));
+        QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
     }
 
     // A server that won't rename onto a file: Replace deletes, then
@@ -820,14 +821,15 @@ private slots:
         TransferOutcome out = send(*connection, replace, true);
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " " + out.error.detail));
         QCOMPARE(readFile(home + "/notes.txt"), QByteArray("new notes"));
-        QVERIFY2(out.note.contains("deleted the old one first"), qPrintable(out.note));
+        QVERIFY2(out.notes.join(" ").contains("deleted the old one first"), qPrintable(out.notes.join(" ")));
 
         TransferPlan drop = plan("up5", local + "/notes.txt", "/home/ana/incoming/notes.txt");
         fake.resetLog();
         out = send(*connection, drop, true);
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " " + out.error.detail));
         QCOMPARE(readFile(home + "/incoming/notes.txt"), QByteArray("new notes"));
-        QVERIFY2(out.note.contains("Written directly"), qPrintable(out.note));
+        QVERIFY2(out.notes.join(" ").contains("Written directly"), qPrintable(out.notes.join(" ")));
+        QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
         QVERIFY(fake.commands("RNFR").isEmpty());
         QCOMPARE(QDir(home + "/incoming").entryList(QDir::Files | QDir::Hidden), QStringList{"notes.txt"});
     }

@@ -379,6 +379,8 @@ private slots:
         const TransferOutcome out = send(local, *fs, job);
         QCOMPARE(out.result, TransferOutcome::Done);
         QVERIFY2(clock.elapsed() < 2000, qPrintable(QString::number(clock.elapsed())));
+        // Each part's SHA-256 is signed and checked, so no size-only note.
+        QVERIFY2(out.notes.isEmpty(), qPrintable(out.notes.join(" ")));
         QList<qint64> parts;
         for (const QJsonObject &entry : fake.requests("UploadPart"))
             parts << entry["partNumber"].toInt();
