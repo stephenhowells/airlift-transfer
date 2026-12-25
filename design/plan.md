@@ -1,0 +1,146 @@
+# Portage plan
+
+Portage is Paper's sibling: the same Qt 6 / QML / C++17 stack, the same theme, type and controls, and the same habits in code. This plan covers the architecture every phase builds on, the threading and transfer rules that must hold from the start, the risks, and where it departs from the brief. It was written after reading Paper in full and after an independent review of the transfer engine and threading model (summarised in sections 2 to 4, with its sources at the end).
+
+## 1. Layout
+
+```
+src/            C++ core (static library portage_core) and QML, compiled into the app and the tests
+  main.cpp      the app: engine, context properties, OMARCHY_LOOK_* screenshots, second-launch hand-off
+  theme.*       from Paper: Omarchy palette, light/dark, rounding, text size, contrast helpers
+  translator.*  from Paper: Omarchy language, JSON catalogs in src/i18n
+  fserror.h     the one error type
+  fileentry.*   one listed item, its sort key, and the names-made-visible display rule
+  filesystem.h  the FileSystem interface, Capabilities, CancelToken, ListSink
+  localfilesystem.*   the local disk
+  connection.*  a worker thread that owns one FileSystem; requests carry ids and cancel tokens
+  filelistmodel.*     the rows of one pane: sorted, filtered, diffed in the background
+  pane.*        one file pane's state: location, history, listing, selection
+  backend.*     the app's state and actions, exposed to QML as `backend`
+  singleinstance.*    one process; a second launch hands its arguments over
+  *.qml         the window and its controls (shared controls copied from Paper)
+tests/          Qt Test: portage_tests.cpp, in-process fakes, the real Main.qml offscreen
+bin/            build, test, update, look
+share/          icon and .desktop file
+design/         brief.md (source of truth), plan.md, screenshots/
+```
+
+## 2. Threading rules
+
+These hold in every phase. Each one guards a failure that is hard to see in testing and easy to ship.
+
+1. **One thread per session.** A libssh session, SFTP handle, aio request or curl easy handle is created, used and freed on its connection's thread and nowhere else. Every `FileSystem` method asserts it runs on its owner thread in debug builds.
+2. **The GUI thread never waits on the disk or the network.** No `stat`, `readdir`, network I/O, hashing, SQLite, libsecret, or sorting of more than about 1,000 rows on it.
+3. **Results come back as queued calls** and carry the request id they answer. The receiver drops any answer whose id is not current, so a late listing of a folder already left never shows.
+4. **Cancelling is an atomic token, never a signal.** A busy worker is not running its event loop, so a queued "cancel" would arrive after the work. Loops check the token between directory chunks, aio waits and curl progress callbacks.
+5. **Hard abort.** When a blocking libssh or curl call ignores its token for 2 s, the owner shuts down the session's socket from outside (`shutdown(fd, SHUT_RDWR)`), which touches only a kernel object, and the session is freed on its own thread.
+6. **Every libssh aio request is waited on**, on every exit path, before the file is closed. libssh leaks the ones that are not.
+7. **SQLite lives on one journal thread** (Qt SQL connections are per thread).
+8. **Shutdown suspends before it waits**: every token is set to suspend, prompts fail, workers write a last checkpoint, then threads are joined within 5 s. Never `QThread::terminate()`.
+9. **Process-wide setup** (`curl_global_init`, `ssh_init`, ignoring SIGPIPE) happens in `main()` before any thread starts; every curl handle sets `CURLOPT_NOSIGNAL`.
+
+## 3. Architecture
+
+### File systems
+
+`FileSystem` is a **blocking** interface that runs only on its connection's thread. Blocking keeps each protocol's code straight-line (connect, authenticate, list, read, write), which is how libssh and libcurl's easy interface want to be used, and the thread confines all of its state.
+
+```
+capabilities()
+list(path, ListSink&, CancelToken)      streams entries in chunks
+stat(path, CancelToken)
+makeFolder(path, CancelToken)
+rename(from, to, CancelToken)           never replaces an existing name
+remove(paths, trash, CancelToken)
+restore(trashed, original, CancelToken) local trash only (Z)
+-- from phase 2 and 3:
+connect(Prompter&) · setTimes · setPermissions · openRead · openWrite · serverCopy · link
+```
+
+- **`ListSink`** receives entries a chunk at a time (1,000 entries or 50 ms), so a 50,000-entry folder or an S3 listing of many pages starts showing early.
+- **`Capabilities`** are flags filled in after connecting (FTP `FEAT` and SFTP extensions differ per server): atomic rename, permissions, symlinks, set modified time, resume download and upload, server-side copy, public link, presigned link, trash, real folders, cheap folder rename, atomic write, plus the checksums a server can verify, its connection limit, and a minimum interval between writes to one key (R2's one per second). Explanations such as "Rename copies each object, then deletes the original" come from the file system, so QML never asks which protocol it is showing.
+- **`FsError`** is one value: kind, a plain translated sentence that names the thing and the remedy, the raw detail (redacted from phase 2 on), whether retrying can help, and when to retry.
+- **Implementations:** `LocalFileSystem` (phase 1), `SftpFileSystem`, `FtpFileSystem`, `S3FileSystem` with presets for AWS, R2 and generic S3-compatible services. R2 is a preset with its own form and rules, not a copy.
+
+### Connections
+
+- **`Connection`** (GUI thread) owns a `QThread` and a worker object on it that owns one `FileSystem`. Each request gets an id from an atomic counter and a cancel token; the work runs as a lambda on the worker, and the answer is posted back to the GUI with the id.
+- **`ConnectionPool`** (phase 2) keeps one browsing connection per server and opens transfer connections lazily up to the server's limit, closing them after 60 s idle. When a server refuses another connection, the pool lowers that server's limit for the session and requeues the job instead of failing it. A server-to-server job takes both of its connections at once or neither, so two jobs never deadlock.
+- **`Prompter`** (phase 2) lets a worker ask the GUI something (host key, password, two-factor code, conflict) and wait, waking if the request is cancelled. It never runs on the GUI thread.
+
+### The window's state
+
+- **`Pane`** holds one file pane: its location, back and forward history, the current request id and cancel token, the listing cache, the filter, and the selection.
+- **`FileListModel`** is a `QAbstractListModel` over a vector of entries. Sorting uses `QCollatorSortKey`s built on the worker (natural order, case-insensitive), and sorting and diffing run on Qt's thread pool. A refresh in place becomes row removals, insertions and changes, so the view keeps its scroll position. The first load, a different folder or a large change resets the model. Selection is kept by name, never by row.
+- **`Backend`** is what QML sees as `backend`: the two panes, the places, settings, undo, clipboard, opening files in their apps.
+
+## 4. Transfer engine (phase 3)
+
+Designed now so phase 1 does not have to be torn up.
+
+- **`TransferEngine`** (GUI thread) owns the queue, scheduling, retry timers and each batch's conflict answer.
+- **States:** Queued → Waiting for a connection → Preparing (stat both ends) → [Asking about a conflict] → Transferring → Finalizing → Verifying → Done. A retryable error goes to RetryWait and back to Queued; Paused and Cancelled from any live state; Failed stays listed until dismissed. On launch, anything that was mid-transfer comes back Queued to resume. A server that needs keyboard-interactive sign-in comes back Paused, so a two-factor prompt never appears unannounced.
+- **The file system owns safe writes.** `openWrite` takes `{safe, confined folder, expected size, mtime, content type}` and returns a stream with `write`, `commit` (rename into place, complete the multipart upload, set mtime) and `abort(keep for resume)`. `commit` reports whether a partial file was used and any note such as "Written directly: the server refused the rename." The engine never asks which protocol it is writing to.
+- **Partial files** are named `.<name>.<id>.portage-part` (cut to fit 255 bytes), opened with `O_EXCL` beneath the destination folder without following symlinks, and renamed into place with `RENAME_NOREPLACE` unless the user chose Replace.
+- **Resume** only when the source's size and mtime (and ETag on S3) match the journal, and always from the journaled contiguous checkpoint, never from the size of the remote partial: with several writes in flight, a crash can leave holes behind the last one that landed. Local partials are synced before each checkpoint.
+- **Verification:** byte count always; `Content-MD5` per S3 PUT and part; **SFTP against OpenSSH and plain FTP have no checksum, so they verify by byte count only**, and the details say so.
+- **Retry:** full jitter, delay random in [0, min(60 s, 1 s × 2ⁿ)], at most 6 attempts, honouring `Retry-After`; for network errors, timeouts, 429 and 5xx; never for a refused login, a full disk or quota, denied permission, a rejected name or a host key problem. A transfer is stalled after 60 s without bytes.
+- **Between servers:** a bounded ring (8 × 1 MiB) between the two connection threads. Memory stays below ring size plus parts in flight times part size.
+- **Progress is polled, not signalled.** Workers update atomic counters; a 100 ms timer, running only while transfers run, reads them, smooths speed over about 5 s, and sends one merged `dataChanged` to the transfer list and to any pane showing an arriving row. QML animates between readings.
+- **The signature moment:** once a job's conflict is settled, every pane showing the destination folder inserts the row in its sorted place with state Arriving. Its fill follows `progress` with a short animation, its text settles to full strength when verified, and a refresh never replaces an Arriving row. Only delegates in view exist, so only rows in view animate.
+- **Journal:** SQLite in WAL mode at `~/.local/state/portage-transfer/journal.sqlite3` (0600), state changes written at once, progress checkpointed every 2 s or 8 MiB. Tables: `batch` (conflict answer, notified), `transfer` (endpoints, paths, source size, mtime and ETag, checkpoint, opaque resume state, write note, attempts, redacted error), `transfer_chunk` (multipart parts and their ETags), `abandoned_upload` (only uploads Portage started). No secret goes in any column.
+
+## 5. Risks
+
+1. **High: aio requests left unwaited, or blocking calls, during cancel and shutdown.** Rules 4 to 6, and a test under ThreadSanitizer and AddressSanitizer that cancels with 32 requests in flight.
+2. **High: resuming an upload over a remote partial with holes.** Resume from the journaled checkpoint only; the phase 3 gate kills the process mid-upload.
+3. **High: ProxyJump host keys.** libssh runs jump hosts on its own thread and, by default, rejects any jump host not already known and signs in with keys only. Install its verify and auth callbacks so they reach the same host-key and sign-in prompts.
+4. **Medium: false "host key changed".** A server that gains a new key type looks like a different key; prefer the key types already in `known_hosts` before applying the stop rule.
+5. **Medium: SFTP throughput.** Servers without `limits@openssh.com` cap reads at 32 KiB. Keep 16 to 64 requests in flight, sized to bandwidth × round trip, and measure the 80% gate on loopback, with the same cipher, and with 20 ms of added latency.
+6. **Medium: FTPS certificates.** curl documents certificate details with verification off; read them in a probe that does not sign in, and pin the accepted key. Spike early in phase 5.
+7. **Low: a hung network mount blocks the local browsing thread.** The pane says "Still reading…" after 2 s and the next request gets a fresh thread.
+8. **Low: `Match exec` in `~/.ssh/config` runs commands when libssh parses it.** The host list for the new-server form reads `Host` lines itself; libssh parses the config only when connecting.
+
+## 6. Where the brief is wrong or needs a decision
+
+- **"Server-side copy when both ends are the same S3 account and region."** CopyObject works across regions; what it needs is one key that can read the source and write the destination. Try a server-side copy when the endpoint family and key match, fall back to streaming on AccessDenied or InvalidRequest, and use `UploadPartCopy` above 5 GB (S3 folder renames need it too).
+- **"Default 3 connections for SFTP and FTP."** Counted as the server's total, browsing included (one browse, two transfer), since that is what servers limit. S3 and R2 default to 6, because parallel parts need them.
+- **"A checksum where the protocol gives one."** True, but the app and README should say plainly that SFTP against OpenSSH and plain FTP verify by byte count only.
+- **"Every request carries an id."** Ids only hide late answers; each request also carries a cancel token, so leaving a 50,000-entry folder actually stops listing it.
+- **libssh and `~/.ssh/config`.** ProxyJump is native from libssh 0.11 (Arch has 0.12), IdentityAgent from 0.10, and `Match` is supported except `canonical` and `final`. Not supported: `CanonicalizeHostname`, `HostKeyAlias`, `CheckHostIP`, `UpdateHostKeys`, `VerifyHostKeyDNS`. Phase 2 tests and documents this.
+- **libsecret, not a hand-written D-Bus client.** It handles the Secret Service's encrypted session and unlock prompts; its synchronous calls run on a secrets thread.
+- **rclone's `x-amz-meta-mtime`** is decimal seconds since the epoch with nanoseconds (`%lld.%09d`). Listings do not return metadata, so listings show LastModified and Portage reads the header only for conflicts and transfers. S3 cannot change an object's mtime without a copy, so `SetModifiedTime` is off for S3 except at upload.
+- **FTP upload to a temporary name, then rename,** goes through curl's `POSTQUOTE` `RNFR`/`RNTO`, relative to curl's working folder. Many servers refuse to rename onto an existing file; then Portage deletes and renames, and the details say the replace was not atomic.
+- **Delete asks, and local delete also goes to the trash with `Z` to undo.** Asking before a recoverable action is friction; I would ask only before permanent (remote) deletes. Phase 1 follows the brief and asks; say if you want the quieter behaviour.
+
+## 7. Decisions where the brief and Paper are silent
+
+Each is the quieter option, and cheap to change.
+
+- **Phase 1's sidebar has no `+`.** It adds a server, and servers arrive in phase 2; the Servers section appears once there is one. Folders are pinned from the menu (`O`, Pin This Folder) or a pane's right-click menu.
+- **Places start as Home and Downloads**; any place can be removed and pinned again.
+- **Sorting has no key.** Name, Size and Modified, and Reverse Order, are in the menu; choosing one shows the column headings for a moment. Pointing at the space above the rows shows them too, and a click there sorts. The order is one setting for both panes.
+- **Dates** follow Paper: Today, Yesterday, the weekday within a week, then the date; the exact time is in Info (`I`).
+- **Sizes** are decimal (1 KB = 1,000 bytes), as GNOME Files and Transmit show them.
+- **One pane below about `ui × 24 × 2` of width** (672 px at the default text size), so a 640 × 460 tile shows one comfortable pane rather than two cramped ones; `Tab` slides to the other.
+- **`F2` with several items selected** says to select one: batch rename is phase 6.
+- **`C` on the local disk** copies a `file://` link; `Shift+C` the path.
+- **`Ctrl+L`** takes a path, with `~` and paths relative to the folder shown; completing names with `Tab` waits for a later phase, since it needs listings off the GUI thread.
+- **Recent folders** (the last 30) join the places in `Ctrl+P`, kept in `~/.local/state/portage-transfer/state.json` with each pane's last location, so Portage opens where you left it.
+- **Hidden files** are one setting for both panes, kept between runs.
+- **Names are made visible:** control characters show as their Unicode control pictures (␊) and bidirectional controls as `‹U+202E›`, everywhere a name is shown.
+- **The `PortalFilePicker`** is copied in phase 2, where choosing a key file first needs it, and `RoundedCorners` in phase 6, for preview thumbnails; copying them now would leave them unused. The `Prompter`, the connection pool and the log redactor wait for phase 2 for the same reason.
+- **English only.** Every string is in `src/i18n/en.json`; Paper's Danish and Arabic catalogs are not carried over. Right-to-left layout is tested with Arabic chosen and no catalog.
+- **The `sftp`, `ftp` and `ftps` URL schemes are registered in phase 2,** when Portage can open them. Phase 1's second launch raises the window and opens a local path or `file://` URL.
+- **The test and release workflows** and the AUR files arrive in phase 8, as the brief orders; `packaging/PKGBUILD`, which `bin/update` builds, comes with phase 1.
+
+## Sources checked for this plan
+
+- libssh SFTP API, aio and limits: https://api.libssh.org/stable/group__libssh__sftp.html
+- libssh and threads: https://api.libssh.org/stable/libssh_tutor_threads.html
+- libssh changelog: https://gitlab.com/libssh/libssh-mirror/-/raw/master/CHANGELOG
+- libcurl thread safety: https://curl.se/libcurl/c/threadsafe.html; `CURLOPT_POSTQUOTE`, `CURLOPT_XFERINFOFUNCTION`, `CURLOPT_CERTINFO` on curl.se
+- S3 CopyObject: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html; integrity: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html
+- R2 multipart: https://developers.cloudflare.com/r2/objects/multipart-objects/; S3 compatibility: https://developers.cloudflare.com/r2/api/s3/api/
+- rclone S3 metadata: https://rclone.org/s3/
+- Qt threads and modules: https://doc.qt.io/qt-6/threads-modules.html

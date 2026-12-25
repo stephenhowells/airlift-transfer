@@ -1,0 +1,23 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="Sidebar.qml">Sidebar.qml</file>
+        <file alias="FilePane.qml">FilePane.qml</file>
+        <file alias="Field.qml">Field.qml</file>
+        <file alias="ConfirmDialog.qml">ConfirmDialog.qml</file>
+        <file alias="NameDialog.qml">NameDialog.qml</file>
+        <file alias="PickerDialog.qml">PickerDialog.qml</file>
+        <file alias="InfoDialog.qml">InfoDialog.qml</file>
+        <file alias="DetailsDialog.qml">DetailsDialog.qml</file>
+        <file alias="HelpOverlay.qml">HelpOverlay.qml</file>
+        <file alias="Toast.qml">Toast.qml</file>
+        <file alias="LineIcon.qml">LineIcon.qml</file>
+        <file alias="PrimaryButton.qml">PrimaryButton.qml</file>
+        <file alias="RowHighlight.qml">RowHighlight.qml</file>
+        <file alias="WheelScroll.qml">WheelScroll.qml</file>
+        <file alias="fonts/InstrumentSans.ttf">fonts/InstrumentSans.ttf</file>
+        <file alias="fonts/InstrumentSans-Italic.ttf">fonts/InstrumentSans-Italic.ttf</file>
+        <file alias="portage-transfer.svg">../share/portage-transfer.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+    </qresource>
+</RCC>

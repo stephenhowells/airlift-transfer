@@ -1,0 +1,76 @@
+# Portage
+
+A calm, keyboard-first file transfer app for Omarchy (Arch, Hyprland, Wayland), in C++17, Qt 6 / QML and CMake. Visible name **Portage**; binary, package, Wayland app id, `.desktop` file, icon and config folder **`portage-transfer`** (Gentoo owns `portage`).
+
+`design/brief.md` is the source of truth. `design/plan.md` holds the architecture, the threading rules, the transfer design, and every decision the brief left open. Read both before changing behaviour. Portage is a sibling of Paper (`https://github.com/stephenhowells/paper`): where the brief is silent, do what Paper does; where Paper is silent, choose the quieter option and note it in `design/plan.md`.
+
+## Commands
+
+```bash
+bin/build                 # configure and build into build/ (Release)
+bin/test                  # build, then run the Qt tests offscreen (ctest); bin/test -V for every test function
+build/portage_tests windowFitsANarrowTile   # one test function
+bin/look                  # the phase screenshots into design/screenshots/ (see Looking)
+cmake --install build --prefix ~/.local    # into the launcher, before it is packaged
+```
+
+Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
+
+## Layout
+
+- `src/*.cpp, src/*.h` (except `main.cpp`) form the static library `portage_core`, shared by the app and the tests; a new file there needs no CMake line.
+- `src/*.qml` and the fonts are compiled in through `src/resources.qrc`; **a new QML file needs a line there**.
+- `src/i18n/en.json` lists every string passed to `qsTr`/`tr`.
+- `tests/portage_tests.cpp` is the one test binary; `tests/fakefilesystem.h` is the in-process fake file system.
+
+## Conventions
+
+**Look (from Paper).**
+- All type and spacing scale from `ui = Math.round(theme.textSize * 1.17)`. No fixed font sizes, and spacing in multiples of `ui` (the 10 and 14 px row insets are Paper's, kept on purpose).
+- Every colour comes from `theme`. No hex values in QML. Quiet text goes through `theme.quiet(strength, surface)`, an accent used as text through `theme.legible(color, surface)`, so text keeps 4.5:1 and controls 3:1 on every theme. Pass the surface the text sits on (a selected row, the sidebar tint).
+- One corner everywhere: `theme.corner`.
+- A fade starts from a clear copy of the same colour (`Qt.rgba(c.r, c.g, c.b, 0)`), never `"transparent"`, which is clear black.
+- Motion 70 to 180 ms, `Easing.OutCubic`.
+- The accent means keyboard focus and work in progress, nothing else. Red is for errors only. Icons are `LineIcon`s in quiet colours, never coloured by file type.
+- Names from a file system are shown with `textFormat: Text.PlainText` and through `displayName` (control and bidi characters made visible). Long names elide in the middle.
+- Labels set `horizontalAlignment: Text.AlignLeft` so mirroring puts them right in a right-to-left language; containers opt in with `LayoutMirroring`. Popups are not Items and must opt in themselves.
+
+**Words.** Short, plain, sentence case. Name the thing and the remedy ("You can't open Private. Check its permissions, or choose another folder."). Raw system text goes in `FsError::detail`, behind Show details. Every visible string goes through `qsTr` or `tr` and is listed in `en.json`; counted strings use `%Ln` and get `one` and `other` forms. The tests fail on any mismatch.
+
+**Keys.** Every action has a key and works with the pointer. Single-key shortcuts check `!win.typing`, which is true while a field has the keyboard or a dialog, menu or picker is open; add any new popup to `typing` in `Main.qml`. The shortcut sheet (`HelpOverlay.qml`) lists only keys that work now.
+
+**Code.**
+- Comments say why, in plain sentences, as Paper's do. No commented-out code.
+- C++ is exposed to QML as context properties (`theme`, `translator`, `backend`), with `Q_PROPERTY`s and `Q_INVOKABLE`s; models are `QAbstractListModel`s with named roles.
+- Private files go through `QSaveFile` after the file is created 0600 in a 0700 folder (`writePrivate` in `backend.cpp`).
+- No compiler warnings (`-Wall -Wextra`) and no QML warnings: the window tests fail on any warning the engine reports.
+
+**Threading** (the full rules are in `design/plan.md`, section 2).
+- The GUI thread never touches the disk or network for listings, file operations or anything that can block. File systems run only on their `Connection`'s worker thread.
+- `FileSystem` methods are blocking and take a `CancelToken`; check it between chunks.
+- Every request has an id; an answer whose id is no longer current is dropped. Every request has a cancel token; navigating away cancels it.
+- Sorting and diffing a listing run on the thread pool, never on the GUI thread.
+
+**Tests** follow Paper: Qt Test, in-process fakes, the real `Main.qml` loaded offscreen through the `Window` helper, temp directories for the theme, language, config, state and trash, and no network. Never touch the real home folder, trash or `~/.ssh`: tests set `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` to temp folders. Name test functions as sentences of behaviour (`aLateListingIsDropped`).
+
+## Looking
+
+Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_KEYS` and `OMARCHY_LOOK_DELAY_MS` support. `bin/look` builds a fixture home (folders with long, non-Latin and hostile names, an empty folder, an unreadable folder, two Omarchy themes, a large text size) and captures each phase's screenshots into `design/screenshots/`. Open every image and criticise it against the brief's section 4 before reporting; fix alignment, truncation and contrast.
+
+## Pitfalls
+
+- `Theme` keeps Paper's lookups: the Omarchy theme in `~/.local/state/omarchy/current/theme/colors.toml`, the text size in `~/.config/omarchy/shell.toml`, rounding from `hyprctl`. Without Omarchy it uses its own dark palette and square corners (6 px).
+- `ListView` delegates are not QObject children of the window, so `findChild` cannot see them; the tests' `item()` walks the item tree instead. Popups are found with `findChild`.
+- `QKeySequence("Shift+J")` is what a `Shortcut` matches; QTest must send `Qt::Key_J` with `Qt::ShiftModifier`.
+- `QFile::moveToTrash` writes to `$XDG_DATA_HOME/Trash` (or a `.Trash-<uid>` folder at the top of another mount); undoing a trash removes the `.trashinfo` file as well as moving the file back.
+- `QCollator` is reentrant but not thread-safe; each worker makes its own.
+- A selected row's surface is `theme.selection`, not `theme.colors.selection`: some themes (Tokyo Night) select in their accent, and `theme.selection` thins it until the text on it keeps 4.5:1. Borders and separators may use `theme.colors.selection`.
+- A hidden `Field` keeps QML focus and swallows keys; give it `focus = false` when it hides. Dialogs take focus in `onAboutToShow`, not `onOpened`.
+- The C locale's `QCollator` sorts capitals first; the sort in `filelistmodel.cpp` falls back to English.
+- Show "This folder is empty." only once `Pane.settled` is true, or it flashes before the first chunk arrives.
+- `QFile::moveToTrash` has no `QString *` overload in Qt 6; read the new path from `fileName()` after the move.
+- C++17 has no defaulted `operator==`; write it out. `Q_DECLARE_TR_FUNCTIONS` leaves the members after it private.
+- The strings check reads literals only: `tr(variable)` fails it, so translate where the literal is.
+- Window tests must wait for a dialog's fade-out before sending the next keys, or the keys reach the closing dialog.
+- A row's name is prefixed with a direction mark (U+200E, or U+200F when mirrored) so it lays out in the window's direction: without it an Arabic name in an English window shows its extension first.
+- `bin/look` keeps `XDG_RUNTIME_DIR` outside the fixture home, or the home listing shows a `runtime` folder.

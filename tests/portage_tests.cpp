@@ -1,0 +1,1037 @@
+#include <QDirIterator>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QtConcurrent/QtConcurrentRun>
+#include <QtTest>
+#include <cmath>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "backend.h"
+#include "connection.h"
+#include "fakefilesystem.h"
+#include "filelistmodel.h"
+#include "localfilesystem.h"
+#include "pane.h"
+#include "singleinstance.h"
+#include "swipegesture.h"
+#include "theme.h"
+#include "translator.h"
+#include "wheelclock.h"
+
+namespace {
+
+bool write(const QString &path, const QByteArray &contents) {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+// The window's item with this objectName. What a Repeater, ListView or Loader
+// makes isn't a QObject child of the window, so findChild never finds it; walk
+// the items instead. Popups aren't items: find those with findChild.
+QQuickItem *item(QQuickItem *from, const QString &name) {
+    for (auto *child : from->childItems()) {
+        if (child->objectName() == name)
+            return child;
+        if (auto *found = item(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+QJsonObject readCatalog(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
+// The placeholders in a text, sorted: %1 to %99, and the count (%n, %Ln).
+QStringList placeholders(const QString &text) {
+    static const QRegularExpression placeholder("%L?(?:[1-9][0-9]?|n)");
+    QStringList found;
+    for (auto it = placeholder.globalMatch(text); it.hasNext();)
+        found << it.next().captured();
+    found.sort();
+    return found;
+}
+
+// Every text the sources hand to qsTr() or tr(), and whether a call passes it
+// a count. It walks the code a token at a time, so a string never hides a
+// comment or the other way round, C++'s adjacent literals join, and QML's
+// single quotes count. A text that isn't a literal can't be in a catalog.
+// (Paper's, unchanged.)
+QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
+    QMap<QString, bool> found;
+    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
+        QFile file(info.filePath());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QString code = QString::fromUtf8(file.readAll());
+        qsizetype i = 0;
+        auto literal = [&](QString *text) {
+            const QChar quote = code[i++];
+            for (; i < code.size() && code[i] != quote; ++i) {
+                if (code[i] == '\\' && i + 1 < code.size()) {
+                    const QChar escaped = code[++i];
+                    const int digits = escaped == 'u' ? 4 : escaped == 'x' ? 2 : 0;
+                    bool hex = false;
+                    const ushort unit = code.mid(i + 1, digits).toUShort(&hex, 16);
+                    if (digits && hex) {
+                        *text += QChar(unit);
+                        i += digits;
+                    } else {
+                        *text += escaped == 'n' ? QChar('\n') : escaped == 't' ? QChar('\t') : escaped;
+                    }
+                } else {
+                    *text += code[i];
+                }
+            }
+            ++i;
+        };
+        auto skipSpace = [&] {
+            while (i < code.size() && code[i].isSpace())
+                ++i;
+        };
+        while (i < code.size()) {
+            const QChar c = code[i];
+            if (code.mid(i, 2) == "//") {
+                i = code.indexOf('\n', i);
+                if (i < 0)
+                    break;
+            } else if (code.mid(i, 2) == "/*") {
+                i = code.indexOf("*/", i + 2);
+                if (i < 0)
+                    break;
+                i += 2;
+            } else if (c == '"' || c == '\'') {
+                QString skipped;
+                literal(&skipped);
+            } else if (c.isLetter() || c == '_') {
+                const qsizetype start = i;
+                while (i < code.size() && (code[i].isLetterOrNumber() || code[i] == '_'))
+                    ++i;
+                const QString word = code.mid(start, i - start);
+                skipSpace();
+                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                    continue;
+                ++i;
+                skipSpace();
+                if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
+                    *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
+                    continue;
+                }
+                QString text;
+                do {
+                    literal(&text);
+                    skipSpace();
+                } while (i < code.size() && code[i] == '"');
+                int depth = 0, commas = 0;
+                while (i < code.size()) {
+                    const QChar d = code[i];
+                    if (d == '"' || d == '\'') {
+                        QString skipped;
+                        literal(&skipped);
+                        continue;
+                    }
+                    if (d == '(' || d == '[' || d == '{')
+                        ++depth;
+                    else if ((d == ')' || d == ']' || d == '}') && depth-- == 0)
+                        break;
+                    else if (d == ',' && depth == 0)
+                        ++commas;
+                    ++i;
+                }
+                found[text] = found.value(text) || commas >= 2;
+            } else {
+                ++i;
+            }
+        }
+    }
+    return found;
+}
+
+// Collects a listing, as a pane would.
+struct CollectingSink : ListSink {
+    FileEntries entries;
+    int chunks = 0;
+    void add(const FileEntries &more) override {
+        entries += more;
+        ++chunks;
+    }
+    const FileEntry *find(const QString &name) const {
+        for (const FileEntry &entry : entries)
+            if (entry.name == name)
+                return &entry;
+        return nullptr;
+    }
+};
+
+QStringList names(const FileEntries &entries) {
+    QStringList list;
+    for (const FileEntry &entry : entries)
+        list << entry.name;
+    return list;
+}
+
+QStringList rowNames(const FileListModel &model) {
+    QStringList list;
+    for (int i = 0; i < model.rowCount(); ++i)
+        list << model.nameAt(i);
+    return list;
+}
+
+// A home folder to look around in: a project with folders and files, a
+// hidden file, Downloads with one file, and an empty folder.
+void makeHome(const QString &home) {
+    QDir(home).mkpath("Code/site/assets");
+    QDir(home).mkpath("Code/site/src");
+    QDir(home).mkpath("Downloads");
+    QDir(home).mkpath("Empty");
+    write(home + "/Code/site/index.html", QByteArray(12000, 'x'));
+    write(home + "/Code/site/notes.md", QByteArray(3000, 'x'));
+    write(home + "/Code/site/.env", "SECRET=no\n");
+    write(home + "/Downloads/hero.mp4", QByteArray(4096, 'v'));
+}
+
+// QTest::keyClicks takes only widgets; a Quick window gets one key at a time.
+void typeText(QWindow *window, const QString &text) {
+    for (const QChar c : text)
+        QTest::keyClick(window, c.toLatin1());
+}
+
+// The real Main.qml with a real Theme, Translator and Backend, in a temp
+// home so the desktop's own theme, language, files, settings and trash
+// never count, collecting every warning the engine reports.
+struct Window {
+    QByteArray oldHome;
+    Translator translator;
+    Theme theme;
+    std::unique_ptr<Backend> backend;
+    SwipeGesture paneSwipe;
+    WheelClock wheelClock;
+    QQmlApplicationEngine engine;
+    QStringList warnings;
+    QStringList opened;
+    QQuickWindow *window = nullptr;
+
+    Window(QTemporaryDir &dir)
+        : oldHome(qgetenv("HOME")), translator((qputenv("HOME", dir.path().toUtf8()), dir.filePath("language"))),
+          theme(dir.path()) {
+        backend = std::make_unique<Backend>(Backend::Folders{dir.filePath(".config/portage-transfer"),
+                                                             dir.filePath(".local/state/portage-transfer"), dir.path()});
+        backend->opener = [this](const QUrl &url) {
+            opened << url.toLocalFile();
+            return true;
+        };
+        QCoreApplication::installTranslator(&translator);
+        QObject::connect(&engine, &QQmlEngine::warnings, [this](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", backend.get());
+        engine.rootContext()->setContextProperty("paneSwipe", &paneSwipe);
+        engine.rootContext()->setContextProperty("wheelClock", &wheelClock);
+        engine.load(QUrl("qrc:/Main.qml"));
+        if (engine.rootObjects().isEmpty())
+            return;
+        window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        if (!window || !QTest::qWaitForWindowExposed(window))
+            return;
+        window->requestActivate();
+        if (!QTest::qWaitForWindowActive(window))
+            window = nullptr;
+    }
+    ~Window() {
+        QCoreApplication::removeTranslator(&translator);
+        qputenv("HOME", oldHome);
+    }
+    QObject *popup(const char *name) const { return window->findChild<QObject *>(name); }
+};
+
+} // namespace
+
+class PortageTests : public QObject {
+    Q_OBJECT
+
+    // Every XDG folder points here, so nothing a test does reaches the
+    // real config, state or trash.
+    QTemporaryDir m_xdg;
+
+private slots:
+    void initTestCase() {
+        QQuickStyle::setStyle("Material");
+        for (const char *name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"}) {
+            const QString path = m_xdg.filePath(name);
+            QDir().mkpath(path);
+            qputenv(name, path.toUtf8());
+        }
+    }
+
+    // Hostile names are shown as what they are: a newline as ␊, and a
+    // right-to-left override spelled out, so "gpj.exe" can't pose as
+    // "exe.jpg".
+    void namesAreMadeVisible() {
+        QCOMPARE(FileEntry::visibleName("notes.md"), QString("notes.md"));
+        QCOMPARE(FileEntry::visibleName(QString("two\nlines")), QString("two␊lines"));
+        QCOMPARE(FileEntry::visibleName(QString("bell\x07")), QString("bell␇"));
+        QCOMPARE(FileEntry::visibleName(QString("photo") + QChar(0x202E) + "gpj.exe"), QString("photo‹U+202E›gpj.exe"));
+        QCOMPARE(FileEntry::visibleName(QString("a") + QChar(0x2066) + "b"), QString("a‹U+2066›b"));
+        // Letters of any script are left alone.
+        QCOMPARE(FileEntry::visibleName("Ελληνικά 日本語 العربية"), QString("Ελληνικά 日本語 العربية"));
+    }
+
+    void localListingSeesEveryKindOfItem() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("folder");
+        QVERIFY(write(dir.filePath("file.txt"), QByteArray(1234, 'x')));
+        QVERIFY(write(dir.filePath(".hidden"), "h"));
+        QVERIFY(write(dir.filePath(QString("two\nlines")), ""));
+        QVERIFY(write(dir.filePath("日本語.txt"), "jp"));
+        QVERIFY(QFile::link(dir.filePath("folder"), dir.filePath("to-folder")));
+        QVERIFY(QFile::link(dir.filePath("file.txt"), dir.filePath("to-file")));
+        QVERIFY(QFile::link(dir.filePath("nowhere"), dir.filePath("broken")));
+        const QDateTime then = QDateTime::fromString("2024-03-01T10:00:00Z", Qt::ISODate);
+        QFile file(dir.filePath("file.txt"));
+        QVERIFY(file.open(QIODevice::ReadWrite) && file.setFileTime(then, QFileDevice::FileModificationTime));
+        file.close();
+
+        LocalFileSystem fs;
+        CollectingSink sink;
+        QVERIFY(!fs.list(dir.path(), sink, CancelToken()).failed());
+        QCOMPARE(sink.entries.size(), 8);
+        QVERIFY(sink.find("folder")->isFolder());
+        QCOMPARE(sink.find("file.txt")->size, 1234);
+        QCOMPARE(sink.find("file.txt")->modified, then.toMSecsSinceEpoch());
+        QVERIFY(sink.find(".hidden")->hidden());
+        QVERIFY(sink.find(QString("two\nlines")));
+        QVERIFY(sink.find("日本語.txt"));
+        QCOMPARE(sink.find("to-folder")->type, FileEntry::Link);
+        QVERIFY(sink.find("to-folder")->isFolder());
+        // A link to a file is as big as the file.
+        QCOMPARE(sink.find("to-file")->size, 1234);
+        QVERIFY(!sink.find("to-file")->isFolder());
+        QCOMPARE(sink.find("broken")->type, FileEntry::Link);
+        QVERIFY(!sink.find("broken")->isFolder());
+    }
+
+    void localListingComesInChunksAndStopsWhenCancelled() {
+        QTemporaryDir dir;
+        for (int i = 0; i < 2500; ++i)
+            QVERIFY(write(dir.filePath(QString("f%1").arg(i)), ""));
+        LocalFileSystem fs;
+        CollectingSink sink;
+        QVERIFY(!fs.list(dir.path(), sink, CancelToken()).failed());
+        QCOMPARE(sink.entries.size(), 2500);
+        QVERIFY(sink.chunks >= 3);
+
+        CancelToken token;
+        token.cancel();
+        CollectingSink stopped;
+        QCOMPARE(fs.list(dir.path(), stopped, token).kind, FsError::Cancelled);
+        QVERIFY(stopped.entries.size() < 2500);
+    }
+
+    // Each failure says what happened to what, and what to do; the system's
+    // own words go in the detail.
+    void localErrorsNameTheThingAndTheRemedy() {
+        QTemporaryDir dir;
+        LocalFileSystem fs;
+        CollectingSink sink;
+        const FsError missing = fs.list(dir.filePath("Gone"), sink, CancelToken());
+        QCOMPARE(missing.kind, FsError::NotFound);
+        QCOMPARE(missing.message, QString("Gone isn't there any more."));
+        QVERIFY(missing.detail.contains("No such file"));
+        QVERIFY(!missing.retryable);
+
+        QVERIFY(write(dir.filePath("plain.txt"), ""));
+        QCOMPARE(fs.list(dir.filePath("plain.txt"), sink, CancelToken()).kind, FsError::NotAFolder);
+
+        if (geteuid() != 0) {
+            QDir(dir.path()).mkpath("Private");
+            QFile::setPermissions(dir.filePath("Private"), QFileDevice::Permissions());
+            const FsError denied = fs.list(dir.filePath("Private"), sink, CancelToken());
+            QFile::setPermissions(dir.filePath("Private"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            QCOMPARE(denied.kind, FsError::PermissionDenied);
+            QCOMPARE(denied.message, QString("You can't open Private. Check its permissions, or choose another folder."));
+        }
+    }
+
+    // A rename never replaces what is already there, on any disk.
+    void renameNeverReplaces() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.filePath("a.txt"), "a"));
+        QVERIFY(write(dir.filePath("b.txt"), "b"));
+        LocalFileSystem fs;
+        const FsError taken = fs.rename(dir.filePath("a.txt"), dir.filePath("b.txt"), CancelToken());
+        QCOMPARE(taken.kind, FsError::Exists);
+        QCOMPARE(taken.message, QString("There's already an item named b.txt here. Choose another name."));
+        QFile b(dir.filePath("b.txt"));
+        QVERIFY(b.open(QIODevice::ReadOnly) && b.readAll() == "b");
+        QVERIFY(QFile::exists(dir.filePath("a.txt")));
+
+        QCOMPARE(LocalFileSystem::checkName("x/y").kind, FsError::NameRejected);
+        QCOMPARE(LocalFileSystem::checkName(" ").kind, FsError::NameRejected);
+        QCOMPARE(fs.rename(dir.filePath("a.txt"), dir.filePath(".."), CancelToken()).kind, FsError::NameRejected);
+        QVERIFY(!fs.rename(dir.filePath("a.txt"), dir.filePath("c.txt"), CancelToken()).failed());
+        QVERIFY(QFile::exists(dir.filePath("c.txt")) && !QFile::exists(dir.filePath("a.txt")));
+
+        QVERIFY(!fs.makeFolder(dir.filePath("New"), CancelToken()).failed());
+        QCOMPARE(fs.makeFolder(dir.filePath("New"), CancelToken()).kind, FsError::Exists);
+    }
+
+    // Moved to the trash and put back, with the trash's note of where it
+    // came from gone too.
+    void trashedItemsComeBack() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.filePath("old.txt"), "keep me"));
+        LocalFileSystem fs;
+        QStringList trashed;
+        QVERIFY(!fs.trash({dir.filePath("old.txt")}, trashed, CancelToken()).failed());
+        QCOMPARE(trashed.size(), 1);
+        QVERIFY(!QFile::exists(dir.filePath("old.txt")));
+        QVERIFY(QFile::exists(trashed[0]));
+        // In the test's own trash, never the user's.
+        QVERIFY(trashed[0].startsWith(qEnvironmentVariable("XDG_DATA_HOME")) || trashed[0].startsWith(dir.path()));
+        const QString info = QFileInfo(trashed[0]).absolutePath() + "/../info/" + QFileInfo(trashed[0]).fileName() + ".trashinfo";
+        QVERIFY(QFile::exists(info));
+
+        QVERIFY(!fs.restore(trashed[0], dir.filePath("old.txt"), CancelToken()).failed());
+        QFile back(dir.filePath("old.txt"));
+        QVERIFY(back.open(QIODevice::ReadOnly) && back.readAll() == "keep me");
+        QVERIFY(!QFile::exists(info));
+    }
+
+    // Folders first, then natural order, ignoring case: file2 before file10.
+    void sortingPutsFoldersFirstInNaturalOrder() {
+        FileEntries entries{fakeEntry("file10", FileEntry::File, 10, 3000), fakeEntry("file2", FileEntry::File, 300, 1000),
+                            fakeEntry("File1", FileEntry::File, 20, 2000), fakeEntry("b", FileEntry::File, 1, 4000),
+                            fakeEntry("z dir", FileEntry::Folder, 0, 100), fakeEntry("A dir", FileEntry::Folder, 0, 5000)};
+        QCOMPARE(names(FileListModel::sorted(entries, {})), QStringList({"A dir", "z dir", "b", "File1", "file2", "file10"}));
+        QCOMPARE(names(FileListModel::sorted(entries, {SortOrder::Name, true})),
+                 QStringList({"z dir", "A dir", "file10", "file2", "File1", "b"}));
+        // Size sorts files only; folders keep their names' order.
+        QCOMPARE(names(FileListModel::sorted(entries, {SortOrder::Size, true})),
+                 QStringList({"A dir", "z dir", "file2", "File1", "file10", "b"}));
+        QCOMPARE(names(FileListModel::sorted(entries, {SortOrder::Modified, false})),
+                 QStringList({"z dir", "A dir", "file2", "File1", "file10", "b"}));
+    }
+
+    // A refresh of the folder shown changes rows in place, so the view keeps
+    // its place; marks are kept by name.
+    void aRefreshChangesRowsInPlace() {
+        FileListModel model;
+        FileEntries entries;
+        for (int i = 0; i < 200; ++i)
+            entries << fakeEntry(QString("file%1").arg(i, 3, 10, QChar('0')), FileEntry::File, i);
+        model.setEntries(entries, false);
+        QTRY_COMPARE(model.rowCount(), 200);
+        model.setMarked(model.find("file150"), true);
+
+        QSignalSpy resets(&model, &QAbstractItemModel::modelReset);
+        QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+        FileEntries next = entries;
+        next.removeAt(10);
+        next[20].size = 9999;
+        next << fakeEntry("file050b") << fakeEntry("new folder", FileEntry::Folder);
+        model.setEntries(next, true);
+        QTRY_COMPARE(model.rowCount(), 201);
+        QCOMPARE(resets.size(), 0);
+        QCOMPARE(removed.size(), 1);
+        QCOMPARE(inserted.size(), 2);
+        QVERIFY(changed.size() >= 1);
+        QCOMPARE(model.nameAt(0), QString("new folder"));
+        QCOMPARE(model.at(model.find("file021")).size, 9999);
+        QVERIFY(model.find("file010") < 0);
+        QCOMPARE(rowNames(model), names(FileListModel::sorted(next, {})));
+        QCOMPARE(model.markedNames(), QStringList{"file150"});
+
+        // Most of the folder changed: one reset is cheaper than many moves.
+        FileEntries other;
+        for (int i = 0; i < 150; ++i)
+            other << fakeEntry(QString("other%1").arg(i));
+        model.setEntries(other, true);
+        QTRY_COMPARE(model.rowCount(), 150);
+        QCOMPARE(resets.size(), 1);
+        QCOMPARE(model.markedCount(), 0);
+    }
+
+    // Hidden files and the filter shape the rows without another listing.
+    void hiddenFilesAndTheFilterShapeTheRows() {
+        FileListModel model;
+        model.setEntries({fakeEntry(".env"), fakeEntry("notes.md"), fakeEntry("Notebook", FileEntry::Folder), fakeEntry("index.html")}, false);
+        QTRY_COMPARE(model.rowCount(), 3);
+        QCOMPARE(model.hiddenCount(), 1);
+        model.setShowHidden(true);
+        QCOMPARE(model.rowCount(), 4);
+        model.setFilter("NOTE");
+        QCOMPARE(rowNames(model), QStringList({"Notebook", "notes.md"}));
+        QCOMPARE(model.total(), 4);
+        model.setFilter("");
+        QCOMPARE(model.rowCount(), 4);
+    }
+
+    // Leaving a folder cancels its listing, and an answer that comes late
+    // anyway is dropped: the pane shows only the folder it is on.
+    void aLateListingIsDropped() {
+        auto state = std::make_shared<FakeFileSystem::State>();
+        state->folders["/slow"] = {fakeEntry("slow-1"), fakeEntry("slow-2")};
+        state->folders["/fast"] = {fakeEntry("fast-1")};
+        state->delayMs["/slow"] = 500;
+        Connection connection([state] { return std::make_unique<FakeFileSystem>(state); }, "fake");
+        Pane pane(&connection, "/home", false);
+        QStringList seen;
+        connect(pane.model(), &QAbstractItemModel::rowsInserted, this, [&] { seen << rowNames(*pane.model()); });
+        connect(pane.model(), &QAbstractItemModel::modelReset, this, [&] { seen << rowNames(*pane.model()); });
+
+        pane.open("/slow");
+        QTest::qWait(50);
+        pane.open("/fast");
+        QTRY_COMPARE(rowNames(*pane.model()), QStringList{"fast-1"});
+        QTRY_COMPARE(state->cancelled, 1);
+        QTest::qWait(600);
+        QCOMPARE(rowNames(*pane.model()), QStringList{"fast-1"});
+        QVERIFY(!seen.join(',').contains("slow"));
+
+        // A folder opened again shows its last listing at once.
+        pane.open("/slow");
+        QTRY_COMPARE(rowNames(*pane.model()), QStringList({"slow-1", "slow-2"}));
+        pane.back();
+        QTRY_COMPARE(rowNames(*pane.model()), QStringList{"fast-1"});
+        QCOMPARE(pane.path(), QString("/fast"));
+    }
+
+    void aFailedListingSaysWhy() {
+        auto state = std::make_shared<FakeFileSystem::State>();
+        state->errors["/locked"] = FsError(FsError::PermissionDenied, "You can't open locked.", "Permission denied");
+        Connection connection([state] { return std::make_unique<FakeFileSystem>(state); }, "fake");
+        Pane pane(&connection, "/home", false);
+        pane.open("/locked");
+        QTRY_VERIFY(pane.error().failed());
+        QCOMPARE(pane.error().message, QString("You can't open locked."));
+        QCOMPARE(pane.model()->rowCount(), 0);
+    }
+
+    // The gate: 50,000 files list, sort and show quickly, and scroll to the
+    // end with the keyboard. Timings are printed for the report.
+    void aFolderOfFiftyThousandFilesShowsQuickly() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        const QString big = dir.filePath("Big");
+        QDir().mkpath(big);
+        QElapsedTimer made;
+        made.start();
+        for (int i = 0; i < 50000; ++i) {
+            const QByteArray name = QFile::encodeName(big + QString("/photo-%1.jpg").arg(i));
+            const int fd = ::open(name.constData(), O_CREAT | O_WRONLY, 0644);
+            QVERIFY(fd >= 0);
+            ::close(fd);
+        }
+        qInfo("made 50,000 files in %lld ms", made.elapsed());
+
+        Window w(dir);
+        QVERIFY(w.window);
+        Pane *pane = w.backend->left();
+        QTRY_VERIFY(pane->model()->rowCount() > 0);
+        QElapsedTimer shown;
+        shown.start();
+        pane->open(big);
+        QTRY_VERIFY_WITH_TIMEOUT(pane->model()->rowCount() == 50000, 10000);
+        const qint64 ms = shown.elapsed();
+        qInfo("listed, sorted and showed 50,000 files in %lld ms", ms);
+        QVERIFY2(ms < 3000, qPrintable(QString::number(ms)));
+        QCOMPARE(pane->model()->nameAt(0), QString("photo-0.jpg"));
+        QCOMPARE(pane->model()->nameAt(9), QString("photo-9.jpg"));
+        QCOMPARE(pane->model()->nameAt(10), QString("photo-10.jpg"));
+
+        // The keyboard reaches the end, and the view follows it.
+        auto *list = item(w.window->contentItem(), "fileList");
+        QVERIFY(list);
+        QTest::keyClick(w.window, Qt::Key_End);
+        QCOMPARE(pane->currentIndex(), 49999);
+        QTRY_VERIFY(list->property("contentY").toReal() > 50000 * 20);
+        // Frames while scrolling a page at a time, drawn and timed.
+        QElapsedTimer frames;
+        frames.start();
+        for (int i = 0; i < 60; ++i) {
+            QTest::keyClick(w.window, Qt::Key_PageUp);
+            w.window->grabWindow();
+        }
+        qInfo("60 page-up frames: %.1f ms a frame (software renderer, grab included)", frames.elapsed() / 60.0);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // The real window, from the keyboard: moving, opening, selecting,
+    // filtering, hidden files, history and panes, with no QML warning.
+    void windowWorksFromTheKeyboard() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left();
+        QTRY_COMPARE(left->path(), dir.path());
+        QTRY_COMPARE(rowNames(*left->model()), QStringList({"Code", "Downloads", "Empty"}));
+
+        QCOMPARE(left->currentIndex(), 0);
+        QTest::keyClick(window, Qt::Key_J);
+        QCOMPARE(left->currentIndex(), 1);
+        QTest::keyClick(window, Qt::Key_K);
+        QCOMPARE(left->currentIndex(), 0);
+        // Into Code, then site, and back out to land on site.
+        QTest::keyClick(window, Qt::Key_L);
+        QTRY_COMPARE(left->path(), dir.filePath("Code"));
+        QTRY_COMPARE(left->model()->rowCount(), 1);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(left->path(), dir.filePath("Code/site"));
+        QTRY_COMPARE(rowNames(*left->model()), QStringList({"assets", "src", "index.html", "notes.md"}));
+        QTest::keyClick(window, Qt::Key_H);
+        QTRY_COMPARE(left->path(), dir.filePath("Code"));
+        QTRY_COMPARE(left->model()->nameAt(left->currentIndex()), QString("site"));
+        QTest::keyClick(window, Qt::Key_Left, Qt::AltModifier);
+        QTRY_COMPARE(left->path(), dir.filePath("Code/site"));
+        QTest::keyClick(window, Qt::Key_Right, Qt::AltModifier);
+        QTRY_COMPARE(left->path(), dir.filePath("Code"));
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(left->path(), dir.filePath("Code/site"));
+        QTRY_COMPARE(left->model()->rowCount(), 4);
+
+        // Enter on a file opens it in its app.
+        left->setCurrentIndex(left->model()->find("notes.md"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(w.opened, QStringList{dir.filePath("Code/site/notes.md")});
+
+        // Marks: one, extended, all and none; Esc clears them.
+        left->setCurrentIndex(0);
+        QTest::keyClick(window, Qt::Key_X);
+        QCOMPARE(left->model()->markedCount(), 1);
+        QTest::keyClick(window, Qt::Key_J, Qt::ShiftModifier);
+        QCOMPARE(left->model()->markedCount(), 2);
+        QCOMPARE(left->selection(), QStringList({"assets", "src"}));
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QCOMPARE(left->model()->markedCount(), 4);
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QCOMPARE(left->model()->markedCount(), 0);
+        QTest::keyClick(window, Qt::Key_X);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(left->model()->markedCount(), 0);
+
+        // The filter narrows the rows as it is typed; Esc in it clears it.
+        QTest::keyClick(window, Qt::Key_Slash);
+        auto *filter = item(window->contentItem(), "filterField");
+        QTRY_VERIFY(filter->hasActiveFocus());
+        typeText(window, "no");
+        QTRY_COMPARE(rowNames(*left->model()), QStringList{"notes.md"});
+        // Single keys type while the filter has the keyboard.
+        QTest::keyClick(window, Qt::Key_J);
+        QCOMPARE(left->filter(), QString("noj"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(left->model()->rowCount(), 4);
+        QVERIFY(!filter->isVisible());
+
+        // Hidden files show and hide, for both panes, and are remembered.
+        QTest::keyClick(window, Qt::Key_Period);
+        QTRY_COMPARE(left->model()->rowCount(), 5);
+        QVERIFY(w.backend->showHidden());
+        QTest::keyClick(window, Qt::Key_Period);
+        QTRY_COMPARE(left->model()->rowCount(), 4);
+
+        // Tab moves the keyboard to the other pane.
+        QCOMPARE(window->property("side").toInt(), 0);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QCOMPARE(window->property("side").toInt(), 1);
+        Pane *right = w.backend->right();
+        QTRY_COMPARE(right->path(), dir.filePath("Downloads"));
+        QTest::keyClick(window, Qt::Key_J);
+        QCOMPARE(left->currentIndex(), 0);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QCOMPARE(window->property("side").toInt(), 0);
+
+        // 1, 2 and 3 choose what shows.
+        auto *sidebar = item(window->contentItem(), "sidebar");
+        auto *rightPane = item(window->contentItem(), "rightPane");
+        QTest::keyClick(window, Qt::Key_1);
+        QTRY_VERIFY(!sidebar->isVisible() && !rightPane->isVisible());
+        QTest::keyClick(window, Qt::Key_2);
+        QTRY_VERIFY(!sidebar->isVisible() && rightPane->isVisible());
+        QTest::keyClick(window, Qt::Key_3);
+        QTRY_VERIFY(sidebar->isVisible() && rightPane->isVisible());
+
+        // D, ? and O.
+        const bool light = w.theme.light();
+        QTest::keyClick(window, Qt::Key_D);
+        QCOMPARE(w.theme.light(), !light);
+        QTest::keyClick(window, Qt::Key_Question);
+        QTRY_VERIFY(w.popup("help")->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Question);
+        QTRY_VERIFY(!w.popup("help")->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_O);
+        QTRY_VERIFY(w.popup("optionsMenu")->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.popup("optionsMenu")->property("visible").toBool());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Rename, new folder and trash, each with its key, and Z to undo.
+    void windowRenamesMakesFoldersAndTrashes() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left();
+        left->open(dir.filePath("Code/site"));
+        QTRY_COMPARE(left->model()->rowCount(), 4);
+        auto *names = w.popup("nameDialog");
+
+        // F2 starts with the name, its extension left out of the selection.
+        left->setCurrentIndex(left->model()->find("notes.md"));
+        QTest::keyClick(window, Qt::Key_F2);
+        QTRY_VERIFY(names->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Backspace);
+        typeText(window, "readme");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!names->property("visible").toBool());
+        QTRY_VERIFY(QFile::exists(dir.filePath("Code/site/readme.md")));
+        QTRY_COMPARE(left->model()->nameAt(left->currentIndex()), QString("readme.md"));
+        QTRY_VERIFY(w.backend->undoable());
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(QFile::exists(dir.filePath("Code/site/notes.md")));
+        QVERIFY(!QFile::exists(dir.filePath("Code/site/readme.md")));
+
+        // A name that is taken keeps the dialog up and says so.
+        QTRY_COMPARE(left->model()->find("notes.md") >= 0, true);
+        left->setCurrentIndex(left->model()->find("notes.md"));
+        QTest::keyClick(window, Qt::Key_F2);
+        QTRY_VERIFY(names->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        typeText(window, "index.html");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(names->property("error").toString(), QString("There's already an item named index.html here. Choose another name."));
+        QVERIFY(names->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!names->property("visible").toBool());
+
+        // Shift+N makes a folder and puts the keyboard on it.
+        QTest::keyClick(window, Qt::Key_N, Qt::ShiftModifier);
+        QTRY_VERIFY(names->property("visible").toBool());
+        typeText(window, "drafts");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(QFileInfo(dir.filePath("Code/site/drafts")).isDir());
+        QTRY_COMPARE(left->model()->nameAt(left->currentIndex()), QString("drafts"));
+        QTRY_VERIFY(!names->property("visible").toBool());
+
+        // Delete asks, then moves both marked items to the trash; Z puts them back.
+        left->setCurrentIndex(left->model()->find("index.html"));
+        QTest::keyClick(window, Qt::Key_X);
+        left->setCurrentIndex(left->model()->find("notes.md"));
+        QTest::keyClick(window, Qt::Key_X);
+        QTest::keyClick(window, Qt::Key_Delete);
+        auto *confirm = w.popup("confirm");
+        QTRY_VERIFY(confirm->property("visible").toBool());
+        QCOMPARE(confirm->property("title").toString(), QString("Move 2 items to the trash?"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!QFile::exists(dir.filePath("Code/site/index.html")));
+        QVERIFY(!QFile::exists(dir.filePath("Code/site/notes.md")));
+        QTRY_COMPARE(left->model()->rowCount(), 3);
+        QTRY_VERIFY(w.backend->undoable());
+        QTRY_VERIFY(!confirm->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(QFile::exists(dir.filePath("Code/site/index.html")) && QFile::exists(dir.filePath("Code/site/notes.md")));
+        QTRY_COMPARE(left->model()->rowCount(), 5);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Ctrl+L takes a path; Ctrl+P and G G go to a place by part of its name.
+    void windowGoesWhereItIsTold() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left();
+        QTRY_COMPARE(left->model()->rowCount(), 3);
+
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
+        auto *field = item(window->contentItem(), "pathField");
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        typeText(window, "~/Nowhere");
+        QTest::keyClick(window, Qt::Key_Return);
+        auto *error = item(window->contentItem(), "pathError");
+        QTRY_VERIFY(error->isVisible());
+        QCOMPARE(error->property("text").toString(), QString("There's nothing at ~/Nowhere. Check the path."));
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        typeText(window, "~/Code/site/notes.md");
+        QTest::keyClick(window, Qt::Key_Return);
+        // A file opens its folder, with the file selected.
+        QTRY_COMPARE(left->path(), dir.filePath("Code/site"));
+        QTRY_COMPARE(left->model()->nameAt(left->currentIndex()), QString("notes.md"));
+        QTRY_VERIFY(!field->isVisible());
+
+        QTest::keyClick(window, Qt::Key_G);
+        QTest::keyClick(window, Qt::Key_G);
+        auto *picker = w.popup("picker");
+        QTRY_VERIFY(picker->property("visible").toBool());
+        typeText(window, "down");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(left->path(), dir.filePath("Downloads"));
+        QTRY_VERIFY(!picker->property("visible").toBool());
+
+        // Pinned from the menu's action, a folder joins the places, and the
+        // settings that keep it are the user's alone.
+        left->open(dir.filePath("Code/site"));
+        QTRY_COMPARE(left->path(), dir.filePath("Code/site"));
+        w.backend->pin(0);
+        QCOMPARE(w.backend->places().size(), 3);
+        const QString config = dir.filePath(".config/portage-transfer/config.json");
+        QCOMPARE(QFile::permissions(config), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadUser | QFileDevice::WriteUser);
+        QCOMPARE(QFile::permissions(QFileInfo(config).absolutePath()) & 0x0077, QFileDevice::Permissions());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Portage opens where it was left.
+    void panesOpenWhereTheyWereLeft() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        {
+            Window w(dir);
+            QVERIFY(w.window);
+            w.backend->left()->open(dir.filePath("Code/site"));
+            QTRY_COMPARE(w.backend->left()->model()->rowCount(), 4);
+        }
+        const QString state = dir.filePath(".local/state/portage-transfer/state.json");
+        QCOMPARE(QFile::permissions(state) & 0x0077, QFileDevice::Permissions());
+        Window w(dir);
+        QVERIFY(w.window);
+        QCOMPARE(w.backend->left()->path(), dir.filePath("Code/site"));
+        QCOMPARE(w.backend->right()->path(), dir.filePath("Downloads"));
+    }
+
+    // A narrow tile drops the sidebar, then shows one pane, and Tab slides
+    // to the other.
+    void windowFitsANarrowTile() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        auto *sidebar = item(window->contentItem(), "sidebar");
+        auto *left = item(window->contentItem(), "leftPane");
+        auto *right = item(window->contentItem(), "rightPane");
+
+        window->resize(640, 460);
+        QTRY_VERIFY(!sidebar->isVisible() && left->isVisible() && !right->isVisible());
+        QTRY_COMPARE(left->width(), 640.0);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(!left->isVisible() && right->isVisible());
+        QTRY_COMPARE(right->width(), 640.0);
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(left->isVisible() && !right->isVisible());
+
+        window->resize(900, 460);
+        QTRY_VERIFY(!sidebar->isVisible() && left->isVisible() && right->isVisible());
+        window->resize(1280, 800);
+        QTRY_VERIFY(sidebar->isVisible() && left->isVisible() && right->isVisible());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Arabic mirrors the window: the sidebar goes to the right, and nothing
+    // in the layout complains.
+    void windowReadsRightToLeft() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        QVERIFY(write(dir.filePath("language"), "ar\n"));
+        Window w(dir);
+        QVERIFY(w.window);
+        auto *sidebar = item(w.window->contentItem(), "sidebar");
+        auto *left = item(w.window->contentItem(), "leftPane");
+        QTRY_VERIFY(sidebar->mapToScene({0, 0}).x() > left->mapToScene({0, 0}).x());
+        QTRY_COMPARE(w.backend->left()->model()->rowCount(), 4);
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTest::qWait(200);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+        QGuiApplication::setLayoutDirection(Qt::LeftToRight);
+        QLocale::setDefault(QLocale(QLocale::English));
+    }
+
+    // A folder that can't be opened says why and what to do, with the
+    // system's words behind Show details.
+    void windowSaysWhyAFolderCantBeOpened() {
+        if (geteuid() == 0)
+            QSKIP("root can open any folder");
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        QDir(dir.path()).mkpath("Private");
+        QFile::setPermissions(dir.filePath("Private"), QFileDevice::Permissions());
+        Window w(dir);
+        QVERIFY(w.window);
+        w.backend->left()->open(dir.filePath("Private"));
+        auto *text = item(w.window->contentItem(), "emptyText");
+        QTRY_VERIFY(text->isVisible());
+        // Shown once the folder has answered, never "empty" before it does.
+        QCOMPARE(text->property("text").toString(), QString("You can't open Private. Check its permissions, or choose another folder."));
+        QVERIFY(item(w.window->contentItem(), "showDetails")->isVisible());
+        QFile::setPermissions(dir.filePath("Private"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // A second launch hands its arguments to the first and is done.
+    void aSecondLaunchHandsOver() {
+        QTemporaryDir dir;
+        const QString socket = dir.filePath("portage.socket");
+        SingleInstance first(socket);
+        QVERIFY(first.listen());
+        QSignalSpy launched(&first, &SingleInstance::launched);
+        // A launch of its own, as a second process would be: handOver waits
+        // for the first's answer, which comes from this thread's event loop.
+        QFuture<bool> taken = QtConcurrent::run([socket] {
+            SingleInstance second(socket);
+            return second.handOver({"/tmp/somewhere"}, "/home");
+        });
+        QTRY_COMPARE(launched.size(), 1);
+        QTRY_VERIFY(taken.isFinished());
+        QVERIFY(taken.result());
+        QCOMPARE(launched[0][0].toStringList(), QStringList{"/tmp/somewhere"});
+        QCOMPARE(launched[0][1].toString(), QString("/home"));
+        // Nothing listening: the launch carries on by itself.
+        SingleInstance alone(dir.filePath("nobody.socket"));
+        QVERIFY(!alone.handOver({}, "/"));
+    }
+
+    void themeFallsBack() {
+        QTemporaryDir dir;
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#FFD60A"));
+        QVERIFY(!theme.light());
+        QCOMPARE(theme.corner(), 6);
+    }
+
+    void themeReadsThePalette() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "mode = \"light\"\naccent = \"#112233\"\nbg = #fafafa # paper\n"
+                                                         "foreground = '#202020'\ncolor1 = \"#aa0000\"\n"));
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#112233"));
+        QCOMPARE(theme.background(), QColor("#fafafa"));
+        QCOMPARE(theme.foreground(), QColor("#202020"));
+        QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
+        QVERIFY(theme.light());
+    }
+
+    // D shows the other side, is remembered in a file only the user can read,
+    // and a second D follows the desktop again.
+    void appearanceTogglesAndIsRemembered() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "accent = \"#7a1f9c\"\nbackground = \"#101010\"\nforeground = \"#eeeeee\"\n"));
+        {
+            Theme theme(dir.path());
+            theme.toggleAppearance();
+            QVERIFY(theme.light());
+            QCOMPARE(QFile::permissions(dir.filePath("settings.ini")) & 0x0077, QFileDevice::Permissions());
+        }
+        Theme theme(dir.path());
+        QVERIFY(theme.light());
+        QCOMPARE(theme.accent(), QColor("#7a1f9c"));
+        theme.toggleAppearance();
+        QCOMPARE(theme.appearance(), QString("desktop"));
+        QVERIFY(!theme.light());
+    }
+
+    // Quiet text is as quiet as asked, until that would drop below 4.5:1.
+    void quietTextKeepsItsContrast() {
+        const auto contrast = [](QColor a, QColor b) {
+            const auto lum = [](QColor c) {
+                const auto f = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
+                return .2126 * f(c.redF()) + .7152 * f(c.greenF()) + .0722 * f(c.blueF());
+            };
+            const double x = lum(a), y = lum(b);
+            return (std::max(x, y) + .05) / (std::min(x, y) + .05);
+        };
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "background = \"#ffffff\"\nforeground = \"#000000\"\n"
+                                                         "selection_background = \"#c8c8c8\"\n"));
+        Theme light(dir.path());
+        const QColor selection("#c8c8c8");
+        QVERIFY(contrast(light.quiet(0.2), QColor("#ffffff")) >= 4.5);
+        QVERIFY(contrast(light.quiet(0.4, selection), selection) >= 4.5);
+        QVERIFY(contrast(light.quiet(0.2, selection, 3), selection) >= 3);
+    }
+
+    void translatorFollowsTheLanguageFile() {
+        QTemporaryDir dir;
+        Translator translator(dir.filePath("language"));
+        QCOMPARE(translator.language(), QString("en"));
+        QVERIFY(write(dir.filePath("language"), "da\n"));
+        QTRY_COMPARE(translator.language(), QString("da"));
+        QCOMPARE(Translator::pluralCategory("ar", 3), QString("few"));
+        QLocale::setDefault(QLocale(QLocale::English));
+        QGuiApplication::setLayoutDirection(Qt::LeftToRight);
+    }
+
+    void englishCatalogListsEveryString() {
+        // en.json is what translators work from: every text the sources
+        // translate is in it, as itself or, when counted, as its English
+        // plural forms, and nothing else is.
+        const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
+        QStringList problems;
+        const QMap<QString, bool> used = translatables(sources, &problems);
+        const QJsonObject english = readCatalog(sources + "/i18n/en.json");
+        for (auto it = used.begin(); it != used.end(); ++it) {
+            const QJsonValue value = english.value(it.key());
+            if (value.isUndefined())
+                problems << "missing from en.json: " + it.key();
+            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
+                                    || value.toObject().value("other").toString() != it.key()))
+                problems << "counted, so needs its one and other forms: " + it.key();
+            else if (!it.value() && value.toString() != it.key())
+                problems << "should be itself: " + it.key();
+        }
+        for (const QString &key : english.keys())
+            if (!used.contains(key))
+                problems << "in en.json but no source translates it: " + key;
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void catalogsMatchTheEnglishOne() {
+        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
+        const QJsonObject english = readCatalog(folder + "/en.json");
+        QStringList problems;
+        for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
+            const QJsonObject catalog = readCatalog(file.filePath());
+            for (auto it = catalog.begin(); it != catalog.end(); ++it) {
+                const QJsonValue source = english.value(it.key());
+                if (source.isUndefined())
+                    problems << file.fileName() + ": not in en.json: " + it.key();
+                else if (source.isString() && placeholders(it.value().toString()) != placeholders(it.key()))
+                    problems << file.fileName() + ": other placeholders: " + it.key();
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+};
+
+int main(int argc, char *argv[]) {
+    QGuiApplication app(argc, argv);
+    app.setAttribute(Qt::AA_Use96Dpi, true);
+    PortageTests tests;
+    QTEST_SET_MAIN_SOURCE_PATH
+    return QTest::qExec(&tests, argc, argv);
+}
+
+#include "portage_tests.moc"

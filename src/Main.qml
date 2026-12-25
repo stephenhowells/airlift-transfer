@@ -1,0 +1,564 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+ApplicationWindow {
+    id: win
+    width: 1280
+    height: 800
+    minimumWidth: 640
+    minimumHeight: 460
+    visible: true
+    title: "Portage"
+    color: theme.background
+    font.pixelSize: win.ui
+    // Instrument Sans ships with Portage, as with Paper. Scripts it doesn't
+    // cover, such as Arabic or Japanese, fall back to the system's fonts.
+    font.family: sans.status === FontLoader.Ready ? sans.font.family : "Sans Serif"
+    FontLoader { id: sans; source: "qrc:/fonts/InstrumentSans.ttf" }
+    FontLoader { source: "qrc:/fonts/InstrumentSans-Italic.ttf" }
+
+    Material.theme: theme.light ? Material.Light : Material.Dark
+    Material.accent: theme.accent
+    Material.background: theme.background
+    Material.foreground: theme.foreground
+
+    readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    // All type scales from the desktop's text size (12 px by default).
+    readonly property int ui: Math.round(theme.textSize * 1.17)
+
+    // What shows: 3 is the sidebar and both panes, 2 both panes, 1 the
+    // pane with the keyboard alone.
+    property int panes: 3
+    readonly property int sidebarWidth: Math.round(win.ui * 16)
+    // A pane keeps room for a name, its size and its date beside it.
+    readonly property int paneFloor: Math.round(win.ui * 24)
+    // What fits: a narrower window drops the sidebar first, then shows one
+    // pane and follows the keyboard from one to the other.
+    readonly property int fits: win.width >= win.sidebarWidth + 2 * win.paneFloor ? 3
+                              : win.width >= 2 * win.paneFloor ? 2 : 1
+    readonly property int shown: Math.min(win.panes, win.fits)
+    // The pane the keyboard is in: 0 the left one, 1 the right.
+    property int side: 0
+    readonly property var focused: win.side === 0 ? backend.left : backend.right
+    readonly property var focusedView: win.side === 0 ? leftPane : rightPane
+
+    // Single-key shortcuts are off while a field has the keyboard or a
+    // dialog, menu or picker is up, so typing a letter never triggers one.
+    readonly property bool typing: (win.activeFocusItem instanceof TextInput) || confirm.visible || help.visible
+                                   || optionsMenu.visible || rowMenu.visible || placeMenu.visible
+                                   || nameDialog.visible || picker.visible || info.visible || details.visible
+
+    // "Today" moves on when the window comes forward.
+    onActiveChanged: if (win.active) {
+        leftPane.now = new Date()
+        rightPane.now = new Date()
+    }
+
+    function paneShown(side) {
+        return win.shown > 1 || win.side === side
+    }
+
+    function otherPane() {
+        win.side = 1 - win.side
+    }
+
+    // The row the keyboard is on, in the pane it is in.
+    function currentName() {
+        return win.focused.model.nameAt(win.focused.currentIndex)
+    }
+
+    function openCurrent() {
+        const row = win.focused.currentIndex
+        if (row < 0)
+            return
+        if (!win.focused.openRow(row))
+            backend.openFile(win.side, win.focused.model.nameAt(row))
+    }
+
+    function askTrash() {
+        const names = win.focused.selection()
+        if (names.length === 0)
+            return
+        const side = win.side
+        confirm.ask(names.length === 1 ? qsTr("Move %1 to the trash?").arg(win.focusedView.shownName(names[0]))
+                                       : qsTr("Move %Ln items to the trash?", "", names.length),
+                    qsTr("You can put them back with Z for a few seconds, or later from the trash."),
+                    qsTr("Move to Trash"), () => backend.trash(side, names))
+    }
+
+    function rename() {
+        const names = win.focused.selection()
+        if (names.length === 0)
+            return
+        if (names.length > 1) {
+            toast.show(qsTr("Select one item to rename it."), false)
+            return
+        }
+        const side = win.side
+        const name = names[0]
+        nameDialog.ask(qsTr("Rename"), name, qsTr("Rename"), (newName) => {
+            if (newName === name) {
+                nameDialog.close()
+                return
+            }
+            nameDialog.busy = true
+            nameDialog.request = backend.rename(side, name, newName)
+        }, { selectBase: true })
+    }
+
+    function newFolder() {
+        const side = win.side
+        nameDialog.ask(qsTr("New Folder"), "", qsTr("Create"), (name) => {
+            nameDialog.busy = true
+            nameDialog.request = backend.makeFolder(side, name)
+        })
+    }
+
+    function showInfo() {
+        const name = win.currentName()
+        if (name !== "")
+            info.request = backend.info(win.side, name)
+    }
+
+    // Every place and recent folder, to go to by typing part of its name.
+    function goTo() {
+        picker.show(backend.goToItems(), qsTr("Go to"), qsTr("No places yet."))
+    }
+
+    function setSort(field) {
+        if (backend.sortField === field)
+            backend.setSortDescending(!backend.sortDescending)
+        else
+            backend.setSortField(field)
+        leftPane.revealHeader()
+        rightPane.revealHeader()
+    }
+
+    // A menu at the pointer, or from the keyboard below the row it is for.
+    function popupAt(menu, at) {
+        if (at)
+            menu.popup(at, win.rightToLeft ? at.width - menu.implicitWidth : Math.round(win.ui), at.height)
+        else
+            menu.popup()
+    }
+
+    // The menu opens upward from the ⋯ at the foot of the sidebar; with the
+    // sidebar hidden, from the window's corner.
+    function openOptions() {
+        if (sidebar.visible)
+            optionsMenu.popup(sidebar.optionsButton,
+                              win.rightToLeft ? 0 : sidebar.optionsButton.width - optionsMenu.implicitWidth,
+                              -optionsMenu.implicitHeight - 4)
+        else
+            optionsMenu.popup(win.rightToLeft ? win.width - optionsMenu.implicitWidth - Math.round(win.ui) : Math.round(win.ui),
+                              win.height - optionsMenu.implicitHeight - Math.round(win.ui))
+    }
+
+    function showDetails(message, detail) {
+        details.show(message, detail)
+    }
+
+    Shortcut { sequence: "?"; enabled: !win.typing || help.visible; onActivated: help.visible ? help.close() : help.open() }
+    Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: win.close() }
+    Shortcut { sequences: ["J", "Down"]; enabled: !win.typing; onActivated: win.focused.step(1) }
+    Shortcut { sequences: ["K", "Up"]; enabled: !win.typing; onActivated: win.focused.step(-1) }
+    Shortcut { sequences: ["Shift+J", "Shift+Down"]; enabled: !win.typing; onActivated: win.focused.extend(1) }
+    Shortcut { sequences: ["Shift+K", "Shift+Up"]; enabled: !win.typing; onActivated: win.focused.extend(-1) }
+    Shortcut { sequence: "PgDown"; enabled: !win.typing; onActivated: win.focused.step(win.focusedView.pageRows()) }
+    Shortcut { sequence: "PgUp"; enabled: !win.typing; onActivated: win.focused.step(-win.focusedView.pageRows()) }
+    Shortcut { sequence: "Home"; enabled: !win.typing; onActivated: win.focused.currentIndex = 0 }
+    Shortcut { sequence: "End"; enabled: !win.typing; onActivated: win.focused.currentIndex = win.focused.model.count - 1 }
+    Shortcut { sequence: "X"; enabled: !win.typing; onActivated: win.focused.toggleMark(win.focused.currentIndex) }
+    Shortcut { sequence: "Ctrl+A"; enabled: !win.typing; onActivated: win.focused.toggleMarkAll() }
+    // Into a folder and back out. The arrows follow the screen, so they
+    // swap in a right-to-left language; H and L name the direction.
+    Shortcut { sequence: "L"; enabled: !win.typing; onActivated: win.focused.openRow(win.focused.currentIndex) }
+    Shortcut { sequences: ["H", "Backspace"]; enabled: !win.typing; onActivated: win.focused.up() }
+    Shortcut {
+        sequence: "Right"
+        enabled: !win.typing
+        onActivated: win.rightToLeft ? win.focused.up() : win.focused.openRow(win.focused.currentIndex)
+    }
+    Shortcut {
+        sequence: "Left"
+        enabled: !win.typing
+        onActivated: win.rightToLeft ? win.focused.openRow(win.focused.currentIndex) : win.focused.up()
+    }
+    Shortcut { sequences: ["Return", "Enter"]; enabled: !win.typing; onActivated: win.openCurrent() }
+    Shortcut { sequence: "Tab"; enabled: !win.typing; onActivated: win.otherPane() }
+    Shortcut { sequence: "I"; enabled: !win.typing; onActivated: win.showInfo() }
+    Shortcut { sequence: "F2"; enabled: !win.typing; onActivated: win.rename() }
+    Shortcut { sequence: "Shift+N"; enabled: !win.typing; onActivated: win.newFolder() }
+    Shortcut { sequence: "Delete"; enabled: !win.typing; onActivated: win.askTrash() }
+    Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.copyLink(win.side) }
+    Shortcut { sequence: "Shift+C"; enabled: !win.typing; onActivated: backend.copyPath(win.side) }
+    Shortcut { sequence: "/"; enabled: !win.typing; onActivated: win.focusedView.openFilter() }
+    Shortcut { sequence: "."; enabled: !win.typing; onActivated: backend.showHidden = !backend.showHidden }
+    Shortcut { sequence: "Ctrl+L"; enabled: !win.typing; onActivated: win.focusedView.openPath() }
+    // Ctrl+P too, where a command palette usually is.
+    Shortcut { sequences: ["G, G", "Ctrl+P"]; enabled: !win.typing; onActivated: win.goTo() }
+    Shortcut { sequence: "Alt+Left"; enabled: !win.typing; onActivated: win.focused.back() }
+    Shortcut { sequence: "Alt+Right"; enabled: !win.typing; onActivated: win.focused.forward() }
+    Shortcut { sequence: "R"; enabled: !win.typing; onActivated: win.focused.reload() }
+    Shortcut { sequence: "Z"; enabled: !win.typing && backend.undoable; onActivated: { toast.shown = false; backend.undo() } }
+    Shortcut { sequence: "1"; enabled: !win.typing; onActivated: win.panes = 1 }
+    Shortcut { sequence: "2"; enabled: !win.typing; onActivated: win.panes = 2 }
+    Shortcut { sequence: "3"; enabled: !win.typing; onActivated: win.panes = 3 }
+    Shortcut { sequence: "D"; enabled: !win.typing; onActivated: theme.toggleAppearance() }
+    Shortcut { sequence: "O"; enabled: !win.typing; onActivated: win.openOptions() }
+    // The menu key opens the menu for the row the keyboard is on.
+    Shortcut {
+        sequences: ["Menu", "Shift+F10"]
+        enabled: !win.typing && win.focused.currentIndex >= 0
+        onActivated: rowMenu.show(win.side, win.focusedView.currentRowItem())
+    }
+    // Esc clears the marks, then the filter.
+    Shortcut {
+        sequence: "Escape"
+        enabled: !win.typing && (win.focused.model.markedCount > 0 || win.focused.filter !== "")
+        onActivated: {
+            if (win.focused.model.markedCount > 0)
+                win.focused.clearMarks()
+            else
+                win.focused.filter = ""
+        }
+    }
+
+    // Two fingers swiped sideways in a narrow tile step to the other pane.
+    Binding { target: paneSwipe; property: "area"; value: win.contentItem }
+    Binding { target: paneSwipe; property: "enabled"; value: !win.typing && win.shown === 1 }
+    Binding { target: paneSwipe; property: "direction"; value: 0 }
+    Connections {
+        target: paneSwipe
+        property real travel: 0
+        property bool done: false
+        function onMoved(distance) {
+            if (done)
+                return
+            travel += distance
+            if (Math.abs(travel) < 30)
+                return
+            // Toward the right pane is left, or right in a right-to-left language.
+            const toRight = (travel < 0) !== win.rightToLeft
+            win.side = toRight ? 1 : 0
+            done = true
+        }
+        function onReleased() { travel = 0; done = false }
+        function onCancelled() { travel = 0; done = false }
+    }
+
+    Connections {
+        target: backend
+        function onNotice(text, error, detail) {
+            if (detail !== "")
+                toast.show(text, error, qsTr("Show details"), () => win.showDetails(text, detail))
+            else
+                toast.show(text, error)
+        }
+        function onUndoOffered(text) { toast.show(text, false, qsTr("Undo") + "  Z", () => backend.undo(), 8000) }
+        function onUndoableChanged() { if (!backend.undoable) toast.dropAction() }
+        function onAnswered(request, error) {
+            if (nameDialog.visible && request === nameDialog.request) {
+                nameDialog.busy = false
+                if (error !== "")
+                    nameDialog.error = error
+                else
+                    nameDialog.close()
+            }
+            leftPane.answered(request, error)
+            rightPane.answered(request, error)
+        }
+        function onInfoReady(request, details) {
+            if (request === info.request)
+                info.show(details)
+        }
+        function onOpenRequested(path) { win.focusedView.goTo(path) }
+    }
+
+    // Right-to-left languages mirror the window; the Translator sets the
+    // application's layout direction.
+    Item {
+        id: layout
+        anchors.fill: parent
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        Sidebar {
+            id: sidebar
+            objectName: "sidebar"
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.left: parent.left
+            width: win.shown === 3 ? win.sidebarWidth : 0
+            visible: width > 0
+            currentPath: win.focused.path
+            onPlaceChosen: (path) => win.focused.open(path)
+            onPlaceMenuRequested: (path, at) => placeMenu.show(path, at)
+            onOptionsRequested: win.openOptions()
+            Behavior on width { enabled: win.shown > 1; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+        }
+
+        // The two panes, side by side, or one at a time in a narrow tile.
+        Item {
+            id: panesArea
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.left: sidebar.right
+            anchors.right: parent.right
+            readonly property real split: win.shown > 1 ? Math.round(panesArea.width * backend.divider) : 0
+            // One pane at a time, the other slides in from the side it lies on.
+            transform: Translate { id: paneShift }
+            Connections {
+                target: win
+                function onSideChanged() {
+                    if (win.shown !== 1)
+                        return
+                    const side = (win.side === 1 ? 1 : -1) * (win.rightToLeft ? -1 : 1)
+                    paneSlide.from = side * Math.round(win.ui * 2)
+                    paneSlide.restart()
+                    paneFade.restart()
+                }
+            }
+            NumberAnimation { id: paneSlide; target: paneShift; property: "x"; to: 0; duration: 170; easing.type: Easing.OutCubic }
+            NumberAnimation { id: paneFade; target: panesArea; property: "opacity"; from: 0.9; to: 1; duration: 170; easing.type: Easing.OutQuad }
+
+            FilePane {
+                id: leftPane
+                objectName: "leftPane"
+                pane: backend.left
+                side: 0
+                focused: win.side === 0
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.left: parent.left
+                width: win.shown > 1 ? panesArea.split : panesArea.width
+                visible: win.paneShown(0)
+                onActivated: win.side = 0
+                onFileOpened: (name) => backend.openFile(0, name)
+                onRowMenuRequested: (at) => rowMenu.show(0, at)
+                onShowDetails: (message, detail) => win.showDetails(message, detail)
+                onSortRequested: (field) => win.setSort(field)
+                onFieldClosed: win.contentItem.forceActiveFocus()
+            }
+
+            FilePane {
+                id: rightPane
+                objectName: "rightPane"
+                pane: backend.right
+                side: 1
+                focused: win.side === 1
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: win.shown > 1 ? panesArea.width - panesArea.split : panesArea.width
+                visible: win.paneShown(1)
+                onActivated: win.side = 1
+                onFileOpened: (name) => backend.openFile(1, name)
+                onRowMenuRequested: (at) => rowMenu.show(1, at)
+                onShowDetails: (message, detail) => win.showDetails(message, detail)
+                onSortRequested: (field) => win.setSort(field)
+                onFieldClosed: win.contentItem.forceActiveFocus()
+            }
+
+            // The line between the panes, dragged to share the width
+            // differently; a double click shares it equally again.
+            Rectangle {
+                id: divider
+                objectName: "divider"
+                visible: win.shown > 1
+                x: panesArea.split
+                width: 1
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, dividerHover.hovered || dividerDrag.active ? 0.16 : 0.07)
+                Behavior on color { ColorAnimation { duration: 90 } }
+                Item {
+                    anchors.centerIn: parent
+                    width: Math.round(win.ui * 0.7)
+                    height: parent.height
+                    HoverHandler { id: dividerHover; cursorShape: Qt.SplitHCursor }
+                    DragHandler {
+                        id: dividerDrag
+                        target: null
+                        xAxis.enabled: true
+                        yAxis.enabled: false
+                        cursorShape: Qt.SplitHCursor
+                        onCentroidChanged: {
+                            if (!active)
+                                return
+                            const x = panesArea.mapFromItem(null, centroid.scenePosition.x, 0).x
+                            // Mirrored, the left pane is the one on the right.
+                            const share = x / panesArea.width
+                            backend.divider = win.rightToLeft ? 1 - share : share
+                        }
+                    }
+                    TapHandler { onDoubleTapped: backend.divider = 0.5 }
+                }
+            }
+        }
+
+        Toast {
+            id: toast
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: Math.round(win.ui * 3.6)
+        }
+    }
+
+    // Rows a little tighter than Material's 48 px, closer to the text, lit
+    // under the pointer.
+    component PortageMenuItem: MenuItem {
+        id: menuItem
+        // A setting that is on: a check at the trailing end, so every label
+        // keeps its place.
+        property bool ticked: false
+        // An on-and-off setting, said so to assistive technology.
+        property bool toggle: false
+        Accessible.checkable: menuItem.toggle
+        Accessible.checked: menuItem.ticked
+        // Room for the check, so a long label never runs into it.
+        rightPadding: menuItem.toggle ? Math.round(win.ui * 2.6) : Math.round(win.ui * 1.1)
+        implicitHeight: Math.round(win.ui * 2.4)
+        leftInset: 5
+        rightInset: 5
+        background: RowHighlight { on: menuItem.highlighted; active: menuItem.enabled }
+        LineIcon {
+            visible: menuItem.ticked
+            LayoutMirroring.enabled: menuItem.mirrored
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: parent.right
+            anchors.rightMargin: Math.round(win.ui * 1.1)
+            width: Math.round(win.ui * 1.1)
+            height: width
+            name: "check"
+            color: theme.accent
+        }
+    }
+
+    // A menu on an opaque surface of its own: Material draws the menu's
+    // inside an elevation effect, which the software renderer leaves out.
+    component PortageMenu: Menu {
+        id: portageMenu
+        readonly property real widest: {
+            let width = 0
+            for (let i = 0; i < portageMenu.count; ++i) {
+                const row = portageMenu.itemAt(i)
+                if (row)
+                    width = Math.max(width, row.implicitWidth)
+            }
+            return width
+        }
+        Material.roundedScale: theme.corner
+        topPadding: Math.round(win.ui * 0.35)
+        bottomPadding: Math.round(win.ui * 0.35)
+        delegate: PortageMenuItem {}
+        background: Rectangle {
+            implicitWidth: Math.max(Math.round(win.ui * 14), Math.ceil(portageMenu.widest))
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.corner
+        }
+    }
+
+    component PortageSeparator: MenuSeparator {
+        topPadding: Math.round(win.ui * 0.2)
+        bottomPadding: Math.round(win.ui * 0.2)
+        contentItem: Rectangle { implicitHeight: 1; color: theme.colors.selection }
+    }
+
+    PortageMenu {
+        id: optionsMenu
+        objectName: "optionsMenu"
+        PortageMenuItem {
+            readonly property bool pinned: backend.places.some((place) => place.path === win.focused.path)
+            text: pinned ? qsTr("Unpin This Folder") : qsTr("Pin This Folder")
+            onTriggered: pinned ? backend.unpin(win.focused.path) : backend.pin(win.side)
+        }
+        PortageMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
+        PortageMenuItem { text: qsTr("Go to Folder…"); onTriggered: win.focusedView.openPath() }
+        PortageSeparator {}
+        PortageMenuItem {
+            text: qsTr("Show Hidden Files")
+            toggle: true
+            ticked: backend.showHidden
+            onTriggered: backend.showHidden = !backend.showHidden
+        }
+        PortageMenuItem { text: qsTr("Sort by Name"); toggle: true; ticked: backend.sortField === 0; onTriggered: win.setSort(0) }
+        PortageMenuItem { text: qsTr("Sort by Size"); toggle: true; ticked: backend.sortField === 1; onTriggered: win.setSort(1) }
+        PortageMenuItem { text: qsTr("Sort by Modified"); toggle: true; ticked: backend.sortField === 2; onTriggered: win.setSort(2) }
+        PortageMenuItem {
+            text: qsTr("Reverse Order")
+            toggle: true
+            ticked: backend.sortDescending
+            onTriggered: {
+                backend.setSortDescending(!backend.sortDescending)
+                leftPane.revealHeader()
+                rightPane.revealHeader()
+            }
+        }
+        PortageSeparator {}
+        PortageMenuItem {
+            text: theme.light ? qsTr("Switch to Dark") : qsTr("Switch to Light")
+            onTriggered: theme.toggleAppearance()
+        }
+        PortageMenuItem { text: qsTr("Keyboard Shortcuts"); onTriggered: help.open() }
+    }
+
+    // The menu for a row: what the keyboard's keys do, by pointer.
+    PortageMenu {
+        id: rowMenu
+        objectName: "rowMenu"
+        property int side: 0
+        property bool many: false
+        function show(side, at) {
+            win.side = side
+            rowMenu.side = side
+            rowMenu.many = win.focused.selection().length > 1
+            win.popupAt(rowMenu, at)
+        }
+        PortageMenuItem { text: qsTr("Open"); enabled: !rowMenu.many; onTriggered: win.openCurrent() }
+        PortageMenuItem { text: qsTr("Info"); enabled: !rowMenu.many; onTriggered: win.showInfo() }
+        PortageMenuItem { text: qsTr("Rename…"); enabled: !rowMenu.many; onTriggered: win.rename() }
+        PortageSeparator {}
+        PortageMenuItem { text: qsTr("Copy Link"); onTriggered: backend.copyLink(rowMenu.side) }
+        PortageMenuItem { text: qsTr("Copy Path"); onTriggered: backend.copyPath(rowMenu.side) }
+        PortageSeparator {}
+        PortageMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
+        PortageMenuItem { text: qsTr("Move to Trash…"); onTriggered: win.askTrash() }
+    }
+
+    PortageMenu {
+        id: placeMenu
+        objectName: "placeMenu"
+        property string path
+        function show(path, at) {
+            placeMenu.path = path
+            win.popupAt(placeMenu, at)
+        }
+        PortageMenuItem { text: qsTr("Open in the Other Pane"); onTriggered: { win.otherPane(); win.focused.open(placeMenu.path) } }
+        PortageMenuItem { text: qsTr("Remove from Places"); onTriggered: backend.unpin(placeMenu.path) }
+    }
+
+    ConfirmDialog { id: confirm; objectName: "confirm" }
+    NameDialog {
+        id: nameDialog
+        objectName: "nameDialog"
+        // The request this dialog waits on.
+        property int request: -1
+    }
+    HelpOverlay { id: help; objectName: "help" }
+    PickerDialog {
+        id: picker
+        objectName: "picker"
+        onPicked: (item) => win.focused.open(item.value)
+    }
+    InfoDialog {
+        id: info
+        objectName: "info"
+        property int request: -1
+        onShowDetails: (message, detail) => win.showDetails(message, detail)
+    }
+    DetailsDialog { id: details; objectName: "details" }
+}

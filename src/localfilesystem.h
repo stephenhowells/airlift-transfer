@@ -1,0 +1,27 @@
+#pragma once
+
+#include <QCoreApplication>
+
+#include "filesystem.h"
+
+// The local disk. It keeps no state, so any thread may make one; the
+// window's runs on its own Connection's thread like any server's.
+class LocalFileSystem : public FileSystem {
+    Q_DECLARE_TR_FUNCTIONS(LocalFileSystem)
+
+public:
+    Capabilities capabilities() const override;
+    FsError list(const QString &path, ListSink &sink, const CancelToken &token) override;
+    FsError stat(const QString &path, FileEntry &entry, const CancelToken &token) override;
+    FsError makeFolder(const QString &path, const CancelToken &token) override;
+    FsError rename(const QString &from, const QString &to, const CancelToken &token) override;
+    FsError trash(const QStringList &paths, QStringList &trashed, const CancelToken &token) override;
+    FsError restore(const QString &trashed, const QString &original, const CancelToken &token) override;
+
+    // A name no folder can hold: empty, "." or "..", or with a slash or NUL.
+    static FsError checkName(const QString &name);
+
+private:
+    // `op` is what was being done, which picks the words.
+    static FsError errnoError(int error, int op, const QString &path);
+};

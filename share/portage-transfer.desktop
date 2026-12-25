@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Portage
+Comment=Move files between your computer and your servers
+Exec=portage-transfer %U
+Icon=portage-transfer
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupWMClass=portage-transfer

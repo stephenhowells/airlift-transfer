@@ -1,0 +1,8 @@
+/build/
+/packaging/*
+!/packaging/PKGBUILD
+!/packaging/aur/
+/packaging/aur/*
+!/packaging/aur/PKGBUILD
+!/packaging/aur/.SRCINFO
+!/packaging/release.sh

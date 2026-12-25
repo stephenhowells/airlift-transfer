@@ -1,0 +1,136 @@
+#!/bin/bash
+set -euo pipefail
+
+# Screenshots for the review in brief section 11. Builds a throwaway home with
+# awkward names, runs the app offscreen once per shot with a fresh copy of it,
+# and writes the images to design/screenshots (or the folder given). Pass shot
+# names to take only those, such as `bin/look tokyo-night help`.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+out="$(realpath -m "${LOOK_OUT:-$root/design/screenshots}")"
+"$root/bin/build" >/dev/null
+mkdir -p "$out"
+
+work="$(mktemp -d)"
+trap 'chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
+
+# Everything the panes show lives in one template home.
+template="$work/template"
+mkdir -p "$template"/{Documents,Downloads,Music,Pictures,Projects,Videos,Desktop}
+mkdir -p "$template/Documents/Empty folder"
+(
+    cd "$template/Downloads"
+    head -c 48211337 /dev/zero > omarchy-3.1.iso
+    head -c 1823406 /dev/zero > "Quarterly report – final (really final this time) v7 copy.pdf"
+    head -c 9214 /dev/zero > invoice-2026-11.pdf
+    head -c 312 /dev/zero > notes.md
+    head -c 5300112 /dev/zero > "IMG_20261224_183015.jpg"
+    head -c 812 /dev/zero > "東京の写真リスト.txt"
+    head -c 4410 /dev/zero > "تقرير المبيعات السنوي.docx"
+    head -c 99 /dev/zero > $'line\nbreak.txt'
+    head -c 77 /dev/zero > $'invoice‮fdp.exe'
+    mkdir -p "A folder whose name goes on far longer than any column could ever hope to show" "写真" "مشاريع"
+    ln -s omarchy-3.1.iso latest.iso
+    touch -h -d '2026-12-24 18:30' ./*
+)
+(
+    cd "$template/Projects"
+    mkdir -p portage paper dotfiles
+    printf 'x%.0s' {1..2000} > README.md
+)
+touch "$template/.bashrc" "$template/.profile"
+# Outside the template, so each shot doesn't copy 50,000 files.
+mkdir -p "$work/Many"
+python3 -I - "$work/Many" <<'EOF'
+import os, sys
+folder = sys.argv[1]
+for i in range(50000):
+    open(os.path.join(folder, f"file-{i:05d}.dat"), "w").close()
+EOF
+
+write_theme() {
+    mkdir -p "$1/.local/state/omarchy/current/theme"
+    cat > "$1/.local/state/omarchy/current/theme/colors.toml"
+}
+
+# shot NAME SIZE KEYS [LEFT RIGHT] [setup function]
+shot() {
+    local name="$1" size="$2" keys="$3" left="${4:-}" right="${5:-}" setup="${6:-}"
+    if [[ ${#wanted[@]} -gt 0 && ! " ${wanted[*]} " == *" $name "* ]]; then
+        return
+    fi
+    local home="$work/home-$name"
+    rm -rf "$home"
+    cp -a "$template" "$home"
+    mkdir -p "$home/.local/state/portage-transfer" "$work/runtime-$name" "$home/Documents/Locked"
+    chmod 000 "$home/Documents/Locked"
+    ln -s "$work/Many" "$home/Many"
+    chmod 700 "$work/runtime-$name"
+    if [[ -n $left ]]; then
+        printf '{"left": "%s", "right": "%s"}\n' "$home/$left" "$home/$right" \
+            > "$home/.local/state/portage-transfer/state.json"
+    fi
+    [[ -n $setup ]] && "$setup" "$home"
+    HOME="$home" XDG_RUNTIME_DIR="$work/runtime-$name" XDG_CONFIG_HOME="$home/.config" \
+        XDG_STATE_HOME="$home/.local/state" \
+        QT_QPA_PLATFORM=offscreen OMARCHY_LOOK_SCREENSHOT="$out/$name.png" \
+        OMARCHY_LOOK_SIZE="$size" OMARCHY_LOOK_KEYS="$keys" \
+        "$root/build/portage-transfer" 2>"$work/$name.log" || { cat "$work/$name.log" >&2; exit 1; }
+    chmod -R u+rwx "$home"
+    rm -rf "$home"
+    echo "$out/$name.png"
+}
+
+tokyo_night() {
+    write_theme "$1" <<'EOF'
+accent = "#7aa2f7"
+foreground = "#a9b1d6"
+background = "#1a1b26"
+selection_foreground = "#c0caf5"
+selection_background = "#7aa2f7"
+color0 = "#32344a"
+color1 = "#f7768e"
+color2 = "#9ece6a"
+color3 = "#e0af68"
+color4 = "#7aa2f7"
+color7 = "#787c99"
+color8 = "#444b6a"
+EOF
+}
+
+catppuccin_latte() {
+    write_theme "$1" <<'EOF'
+accent = "#1e66f5"
+foreground = "#4c4f69"
+background = "#eff1f5"
+selection_foreground = "#eff1f5"
+selection_background = "#dc8a78"
+color0 = "#bcc0cc"
+color1 = "#d20f39"
+color2 = "#40a02b"
+color3 = "#df8e1d"
+color4 = "#1e66f5"
+color7 = "#5c5f77"
+color8 = "#acb0be"
+EOF
+}
+
+large_text() {
+    mkdir -p "$1/.config/omarchy"
+    printf '[font]\nbase-size = 18\n' > "$1/.config/omarchy/shell.toml"
+}
+
+wanted=("$@")
+shot dark 1280x800 "J J"
+shot light 1280x800 "D J J"
+shot tile 640x460 "J"
+shot wide 1920x600 "J"
+shot tokyo-night 1280x800 "J J X J" "" "" tokyo_night
+shot catppuccin-latte 1280x800 "J J X J" "" "" catppuccin_latte
+shot large-text 1280x800 "J" "" "" large_text
+shot names 1280x800 "Tab J" Projects Downloads
+shot empty 1280x800 "" "Documents/Empty folder" Downloads
+shot error 1280x800 "" Documents/Locked Downloads
+shot many 1280x800 "End" Many Downloads
+shot help 1280x800 "?"
+shot menu 1280x800 "J Menu"
+shot go-to 1280x800 "Ctrl+P"

@@ -1,0 +1,163 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+// Every shortcut, on ?.
+Popup {
+    id: help
+
+    readonly property int ui: Math.round(theme.textSize * 1.17)
+    readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    readonly property color fg: theme.foreground
+
+    anchors.centerIn: Overlay.overlay
+    // A dim over the window rather than Material's grey wash.
+    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, theme.light ? 0.25 : 0.55) }
+    modal: true
+    focus: true
+    padding: Math.round(ui * 2)
+    // Fits the window: one column when two don't, and scrolls when it must.
+    readonly property real room: (parent ? parent.width : 1280) - ui * 2
+    width: Math.min(implicitWidth, room)
+    height: Math.min(implicitHeight, (parent ? parent.height : 800) - ui * 2)
+    onOpened: scroller.contentY = 0
+    background: Rectangle {
+        color: theme.background
+        border.color: theme.colors.selection
+        radius: theme.corner
+    }
+
+    contentItem: Flickable {
+        id: scroller
+        implicitWidth: content.implicitWidth
+        implicitHeight: content.implicitHeight
+        contentWidth: width
+        contentHeight: content.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
+        focus: true
+        // The keys that scroll the sheet when it doesn't fit.
+        function scrollBy(dy) {
+            scroller.contentY = Math.max(0, Math.min(scroller.contentHeight - scroller.height, scroller.contentY + dy))
+        }
+        Keys.onDownPressed: scroller.scrollBy(help.ui * 2)
+        Keys.onUpPressed: scroller.scrollBy(-help.ui * 2)
+        Keys.onPressed: (event) => {
+            // A modal popup keeps the window's shortcuts from it, so ? is its own.
+            if (event.text === "?") {
+                help.close()
+                event.accepted = true
+            } else if (event.key === Qt.Key_PageDown || event.key === Qt.Key_Space || event.key === Qt.Key_J) {
+                scroller.scrollBy(event.key === Qt.Key_J ? help.ui * 2 : scroller.height * 0.85)
+                event.accepted = true
+            } else if (event.key === Qt.Key_PageUp || event.key === Qt.Key_K) {
+                scroller.scrollBy(event.key === Qt.Key_K ? -help.ui * 2 : -scroller.height * 0.85)
+                event.accepted = true
+            }
+        }
+        ScrollBar.vertical: ScrollBar {}
+
+        ColumnLayout {
+            id: content
+            width: scroller.width
+            spacing: Math.round(help.ui * 1.2)
+            // A popup is not an Item and doesn't inherit the window's mirroring,
+            // so its content opts in.
+            LayoutMirroring.enabled: help.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                text: qsTr("Keyboard Shortcuts")
+                font.pixelSize: Math.round(help.ui * 1.3)
+                font.weight: Font.DemiBold
+            }
+
+            GridLayout {
+                columns: help.room >= help.ui * 52 ? 2 : 1
+                rowSpacing: columns === 1 ? Math.round(help.ui * 0.5) : 0
+                columnSpacing: Math.round(help.ui * 2.8)
+
+                Repeater {
+                    model: [
+                        [
+                            { keys: "J  K", action: qsTr("Move down or up") },
+                            { keys: "Shift  J  K", action: qsTr("Extend the selection") },
+                            { keys: "X", action: qsTr("Select or unselect one") },
+                            { keys: "Ctrl  A", action: qsTr("Select all, or none") },
+                            { keys: "L", action: qsTr("Open the folder") },
+                            { keys: "H", action: qsTr("Parent folder") },
+                            { keys: "Enter", action: qsTr("Open the folder, or the file in its app") },
+                            { keys: "Tab", action: qsTr("Other pane") },
+                            { keys: "Alt  ←  →", action: qsTr("Back and forward") },
+                            { keys: "G  G", action: qsTr("Go to a place or recent folder") },
+                            { keys: "Ctrl  L", action: qsTr("Type a path") },
+                            { keys: "/", action: qsTr("Filter this folder") },
+                            { keys: ".", action: qsTr("Show or hide hidden files") },
+                            { keys: "1  2  3", action: qsTr("One pane, two, or two with the sidebar") },
+                            { keys: "?", action: qsTr("Show or hide the shortcuts") },
+                            { keys: "Q", action: qsTr("Quit") }
+                        ],
+                        [
+                            { keys: "I", action: qsTr("Info") },
+                            { keys: "F2", action: qsTr("Rename") },
+                            { keys: "Shift  N", action: qsTr("New folder") },
+                            { keys: "Del", action: qsTr("Move to the trash") },
+                            { keys: "Z", action: qsTr("Undo a rename or trash") },
+                            { keys: "C", action: qsTr("Copy the link") },
+                            { keys: "Shift  C", action: qsTr("Copy the path") },
+                            { keys: "R", action: qsTr("Reload the folder") },
+                            { keys: "Esc", action: qsTr("Clear the selection, then the filter") },
+                            { keys: "D", action: qsTr("Switch light and dark") },
+                            { keys: "O", action: qsTr("Menu") }
+                        ]
+                    ]
+                    delegate: ColumnLayout {
+                        id: helpColumn
+                        required property var modelData
+                        Layout.alignment: Qt.AlignTop
+                        spacing: Math.round(help.ui * 0.5)
+
+                        Repeater {
+                            model: helpColumn.modelData
+                            delegate: RowLayout {
+                                required property var modelData
+                                spacing: Math.round(help.ui * 1.2)
+
+                                // Each key as a keycap.
+                                Row {
+                                    Layout.preferredWidth: Math.round(help.ui * 7.8)
+                                    spacing: 4
+                                    Repeater {
+                                        model: modelData.keys.split("  ")
+                                        delegate: Rectangle {
+                                            required property string modelData
+                                            width: Math.max(height, cap.implicitWidth + Math.round(help.ui * 0.8))
+                                            height: Math.round(help.ui * 1.7)
+                                            radius: theme.corner
+                                            color: Qt.rgba(help.fg.r, help.fg.g, help.fg.b, 0.06)
+                                            border.color: Qt.rgba(help.fg.r, help.fg.g, help.fg.b, 0.14)
+                                            Label {
+                                                id: cap
+                                                anchors.centerIn: parent
+                                                text: parent.modelData
+                                                font.pixelSize: Math.round(help.ui * 0.86)
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
+                                    }
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    text: modelData.action
+                                    color: theme.quiet(0.8, theme.background)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
