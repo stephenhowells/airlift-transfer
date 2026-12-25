@@ -103,7 +103,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
         return failed(looked);
     }
 
-    WriteOptions options{target, plan.id, direct ? QString() : partial, direct ? 0 : offset, src.modified, direct, replace};
+    WriteOptions options{target, plan.id, direct ? QString() : partial, direct ? 0 : offset, src.modified, direct, replace, expected};
     if (direct)
         offset = 0;
     std::unique_ptr<WriteStream> writer;
@@ -130,6 +130,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
         } else if (token.state() == CancelToken::Suspended || error.retryable) {
             // What landed is kept, to carry on from next time.
             if (!writer->flush(landed, CancelToken()).failed()) {
+                out.partial = writer->partial();
                 out.checkpoint = landed;
                 checkpoint(target, out.partial, landed, src.size, src.modified);
             }
@@ -168,6 +169,8 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
             qint64 landed = 0;
             if (const FsError flushed = writer->flush(landed, token); flushed.failed())
                 return stop(flushed);
+            // Some partials only get their name once the first bytes land.
+            out.partial = writer->partial();
             out.checkpoint = landed;
             checkpoint(target, out.partial, landed, src.size, src.modified);
             sinceCheckpoint = 0;

@@ -11,6 +11,8 @@ bin/build                 # configure and build into build/ (Release)
 bin/test                  # build, then run the Qt tests offscreen (ctest); bin/test -V for every test function
 build/airlift_tests windowFitsANarrowTile   # one test function
 build/airlift_sftp_tests readsTheSshConfig  # one SFTP test, against a real sshd
+build/airlift_s3_tests showsEveryKeyAsAName  # one S3 test, against tests/fakes3.py
+python3 tests/fakes3.py --self-test           # the fake's own check against AWS's signature examples
 bin/look                  # the phase screenshots into design/screenshots/ (see Looking)
 cmake --install build --prefix ~/.local    # into the launcher, before it is packaged
 ```
@@ -25,6 +27,7 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 - `tests/airlift_tests.cpp` covers the app and the window; `tests/fakefilesystem.h` is the in-process fake file system.
 - `tests/sftp_tests.cpp` covers `SftpFileSystem` against a real sshd (`tests/sshd.h`, needs `/usr/sbin/sshd`) and, for passwords and two-step codes, an in-process libssh server (`tests/fakesshserver.h`).
 - Transfers: `transfer.cpp` sends one file (`runTransfer`), scans a folder (`runScan`) and owns the `TransferSlot` threads; `transferengine.cpp` is the queue the strip and panel show; `journal.cpp` keeps unfinished transfers in SQLite. Each `FileSystem` owns its safe writes through `openWrite`/`openRead` streams.
+- S3 and R2: `sigv4.cpp` signs (tested on AWS's published examples), `httpclient.cpp` wraps a curl multi handle, `s3filesystem.cpp` is the file system, its streams and its key-to-name mapping. `tests/s3_tests.cpp` runs it against `tests/fakes3.py` (started by `FakeS3` in `tests/fakes3.h`), a fake S3/R2 that checks every signature itself and injects faults through `/__fake/faults`.
 - `tests/delay_proxy.py` adds a round trip for the throughput benchmark (`AIRLIFT_BENCH=1 AIRLIFT_BENCH_DELAY_MS=20 build/airlift_sftp_tests sendsAsFastAsOpenSsh`).
 
 ## Conventions
@@ -57,11 +60,11 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 
 **Tests** follow Paper: Qt Test, in-process fakes, the real `Main.qml` loaded offscreen through the `Window` helper, temp directories for the theme, language, config, state and trash, and no network beyond loopback. Never touch the real home folder, trash, keyring or `~/.ssh`: tests set `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` to temp folders, and the `Window` helper gives `Backend` a temp `sshDir`, no agent, and a `MemorySecretStore`.
 
-**Secrets.** Passwords and passphrases go only to the `SecretStore` (the Secret Service, or memory when none runs), and only after the server accepts them. They never reach settings, `FsError` text, logs or a copied address; libssh logging stays off. `aTypedPasswordIsNeverRepeated` and `aServerPasswordGoesOnlyToTheKeyring` check this. Name test functions as sentences of behaviour (`aLateListingIsDropped`).
+**Secrets.** Passwords, passphrases, S3 secret keys and session tokens go only to the `SecretStore` (the Secret Service, or memory when none runs), and only after the server accepts them. They never reach settings, `FsError` text, logs or a copied address; libssh logging stays off. `aTypedPasswordIsNeverRepeated`, `aServerPasswordGoesOnlyToTheKeyring`, `aBucketIsKeptAcrossARestart` and `secretsNeverShowInErrorsOrLogs` check this. Check current docs before relying on any S3, R2 or libcurl behaviour, never memory. Name test functions as sentences of behaviour (`aLateListingIsDropped`).
 
 ## Looking
 
-Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_KEYS` and `OMARCHY_LOOK_DELAY_MS` support. `bin/look` starts a throwaway sshd on a loopback port for the server shots, builds a fixture home (folders with long, non-Latin and hostile names, an empty folder, an unreadable folder, two Omarchy themes, a large text size) and captures each phase's screenshots into `design/screenshots/`. The transfer shots send sparse files of several gigabytes, which read at once but are written in full, so the copy is still moving when the window is saved. Open every image and criticise it against the brief's section 4 before reporting; fix alignment, truncation and contrast.
+Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_KEYS` and `OMARCHY_LOOK_DELAY_MS` support. `bin/look` starts a throwaway sshd on a loopback port for the server shots, builds a fixture home (folders with long, non-Latin and hostile names, an empty folder, an unreadable folder, two Omarchy themes, a large text size) and captures each phase's screenshots into `design/screenshots/`. The bucket shots run `tests/fakes3.py` too, and hand the app their secrets through `OMARCHY_LOOK_SECRETS` (a JSON file of keyring accounts, read only in look mode). The transfer shots send sparse files of several gigabytes, which read at once but are written in full, so the copy is still moving when the window is saved. Open every image and criticise it against the brief's section 4 before reporting; fix alignment, truncation and contrast.
 
 ## Pitfalls
 
@@ -95,3 +98,10 @@ Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_
 - The kill-and-restart test runs this test binary again as a child (`AIRLIFT_SEND_UNTIL_KILLED`), so `main()` checks for it before running the tests.
 - `pkill -f` matches its own shell's command line and kills it; stop a stray test by the pid from `ps -C airlift_tests`.
 - libssh's channel window is a fixed 2 MiB, reopened in 1 MiB steps, so more requests in flight can't speed up one channel; `SftpReadStream` reads a large file over two channels (`sideChannel()`). Measure with `AIRLIFT_BENCH_DELAY_MS=20`: plain loopback is CPU-bound and hides window problems.
+- `tests/fakes3.py`'s signature checker is written from AWS's pages, never from `sigv4.cpp`; keep it that way, or a mistake in one is mirrored in the other. A key that may not list buckets needs `"listBuckets": false` in its config. A `slow` fault's request is logged when its delay ends, so a cut-off request can show up after `reset-log`; compare the entries' `time` instead.
+- curl's multi interface moves data only while it is driven (`waitAny`). `S3WriteStream` drives it on every `write` and collects finished parts without waiting in `flush`, so a checkpoint every 2 s doesn't drain the parts in flight. Its checkpoint counts full parts only: a short last part is sent again on resume.
+- An S3 multipart upload gets its id when the first part goes out, so `runTransfer` reads `partial()` again at each checkpoint.
+- Storage servers have no `host`; anything that filters servers (`ServerLibrary::load`) must keep them.
+- `QList<QPair<…>>::append({a, b})` with two string literals is ambiguous; use `qMakePair(QByteArray(…), QByteArray(…))`. `FileEntry{…}` aggregate initialisers warn under `-Wextra`; build one with `entryOf` in `s3filesystem.cpp`.
+- A secret saved by the form reaches the keyring on the secrets thread; `QueuedSecretStore` answers lookups from what is still on its way, or a connection opened at once asks again.
+- A `Dialog` answered while its open transition runs stays open; `SignInDialog` closes itself in `onOpened` when no question is left.

@@ -121,6 +121,13 @@ Designed now so phase 1 does not have to be torn up.
 - **FTP upload to a temporary name, then rename,** goes through curl's `POSTQUOTE` `RNFR`/`RNTO`, relative to curl's working folder. Many servers refuse to rename onto an existing file; then Airlift deletes and renames, and the details say the replace was not atomic.
 - **Delete asks, and local delete also goes to the trash with `Z` to undo.** Asking before a recoverable action is friction; I would ask only before permanent (remote) deletes. Phase 1 follows the brief and asks; say if you want the quieter behaviour.
 
+- **"Rename is copy then delete. Run it as a transfer with progress."** Phase 4 does the copy then delete on the browsing connection: a folder rename first counts the objects and asks ("copies its 1,204 items to the new name, then deletes the originals"), then shows "Renaming photos…" until it is done, and the originals go only after every copy succeeded. A row in the transfer strip, with progress, needs a server-side job kind in the engine; it is left for later and noted here.
+- **"Offer to clean up abandoned uploads that Airlift started."** Not built yet. Airlift aborts an upload on cancel, on a failed resume, and when a journaled upload is dropped; an upload is left behind only when its journal is lost. A bucket lifecycle rule (`AbortIncompleteMultipartUpload`) is the reliable cleanup, and a later phase can list the journal's upload ids with ListMultipartUploads.
+- **Server-side copy between two S3 panes** is not wired into the engine yet: such a transfer streams through this computer. `S3FileSystem::copyObject` (with `UploadPartCopy` above 5 GiB) is ready for it.
+- **Conditional copies.** S3 accepts `If-None-Match: *` on CopyObject since October 2025, so a rename never writes over an object that appeared meanwhile; a service that answers 501 to it gets the copy without it, after the name was checked.
+- **An R2 server's address** is built from the account and jurisdiction. An `endpoint` kept in its settings overrides that; the form never sets it, and the tests use it to reach the fake.
+- **S3 asks for a bucket the same way R2 does** when a key can't list them (only on `AccessDenied`; a bad signature, key or token says so instead), and keeps the answer as the server's bucket.
+
 ## 7. Decisions where the brief and Paper are silent
 
 Each is the quieter option, and cheap to change.
@@ -142,6 +149,8 @@ Each is the quieter option, and cheap to change.
 - **The `sftp` URL scheme is registered in phase 2, and `ftp` and `ftps` in phase 5,** each when Airlift can open it, through `MimeType=x-scheme-handler/…` in the `.desktop` file. Airlift never makes itself the default handler. A password in an address is ignored, and the addresses Airlift copies never hold one.
 - **The transfer strip** names the file when one is moving; with several it says "3 files → Downloads" and their progress together, so the percentage and the time left describe the same thing. While a conflict waits it says "Waiting for your answer."
 - **Up to four transfers at once on this computer**; a server gets its own limit (3 by default, browsing included).
+- **A presigned link asks how long it lasts** (1 hour, 1 day or 7 days, the longest SigV4 allows) each time; a bucket with a public address copies that instead and doesn't ask. The toast says how long the link works.
+- **The sidebar's detail for a bucket server** is its bucket and service ("media · Amazon S3", or the endpoint's host).
 - **The test and release workflows** and the AUR files arrive in phase 8, as the brief orders; `packaging/PKGBUILD`, which `bin/update` builds, comes with phase 1.
 
 ## Sources checked for this plan

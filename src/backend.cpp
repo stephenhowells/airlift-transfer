@@ -75,7 +75,7 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
             const Server *server = m_servers.find(id);
             if (!server)
                 return std::nullopt;
-            return Pane::Source{server->label(), QStringLiteral("SFTP"), m_servers.connection(id)};
+            return Pane::Source{server->label(), server->protocolName(), m_servers.connection(id)};
         };
         connect(&m_servers, &ServerLibrary::sourceChanged, pane, &Pane::refreshSource);
         connect(pane, &Pane::locationChanged, this, [this, pane] {
@@ -157,10 +157,18 @@ QVariantList Backend::servers() const {
     QVariantList servers;
     for (const Server &server : m_servers.servers()) {
         const QString user = server.user.isEmpty() ? QString() : server.user + QLatin1Char('@');
+        QString detail = user + server.host;
+        if (server.storage()) {
+            // The bucket, if not already its name, and where it is.
+            const QString where = server.protocol == Server::R2 ? QStringLiteral("R2")
+                                : server.endpoint.isEmpty()     ? QStringLiteral("Amazon S3")
+                                                                : QUrl(server.endpointUrl()).host();
+            detail = server.bucket.isEmpty() || server.label() == server.bucket ? where : server.bucket + QStringLiteral(" · ") + where;
+        }
         servers << QVariantMap{{"id", server.id},
                                {"name", server.label()},
                                {"folder", server.folder},
-                               {"detail", user + server.host},
+                               {"detail", detail},
                                {"connected", m_servers.connected(server.id)}};
     }
     return servers;
@@ -219,17 +227,69 @@ QVariantMap Backend::serverForm(const QString &id) const {
     const Server *server = m_servers.find(id);
     if (!server)
         return {};
-    return {{"id", server->id},     {"name", server->name}, {"folder", server->folder},
-            {"host", server->host}, {"port", server->port > 0 ? QString::number(server->port) : QString()},
-            {"user", server->user}, {"signIn", int(server->signIn)},
-            {"keyFile", server->keyFile}, {"path", server->path}};
+    return {{"id", server->id},
+            {"protocol", int(server->protocol)},
+            {"name", server->name},
+            {"folder", server->folder},
+            {"host", server->host},
+            {"port", server->port > 0 ? QString::number(server->port) : QString()},
+            {"user", server->user},
+            {"signIn", int(server->signIn)},
+            {"keyFile", server->keyFile},
+            {"path", server->path},
+            {"accessKey", server->accessKey},
+            {"region", server->region},
+            {"endpoint", server->protocol == Server::S3 ? server->endpoint : QString()},
+            {"bucket", server->bucket},
+            {"pathStyle", server->pathStyle},
+            {"account", server->account},
+            {"jurisdiction", server->jurisdiction},
+            {"publicUrl", server->publicUrl}};
 }
 
 QVariantMap Backend::saveServer(const QVariantMap &form) {
-    Server server;
-    server.id = form.value("id").toString();
+    // What the form doesn't show (regions learned, R2 behind a proxy) stays.
+    const QString existing = form.value("id").toString();
+    Server server = m_servers.find(existing) ? *m_servers.find(existing) : Server();
+    server.id = existing;
+    server.protocol = Server::Protocol(std::clamp(form.value("protocol").toInt(), 0, 2));
     server.name = form.value("name").toString();
     server.folder = form.value("folder").toString();
+    if (server.storage()) {
+        server.accessKey = form.value("accessKey").toString().trimmed();
+        server.bucket = form.value("bucket").toString().trimmed();
+        server.publicUrl = form.value("publicUrl").toString().trimmed();
+        const QString secret = form.value("secret").toString().trimmed();
+        if (existing.isEmpty() && secret.isEmpty())
+            return {{"problem", tr("Type the secret access key.")}};
+        if (server.protocol == Server::R2) {
+            // The account ID, or the S3 API address copied from the dashboard.
+            const QString typed = form.value("account").toString();
+            QString account, jurisdiction = form.value("jurisdiction").toString(), bucket;
+            if (!typed.trimmed().isEmpty() && !takeApartR2(typed, account, jurisdiction, bucket))
+                return {{"problem", tr("Paste the account ID, or the S3 API address, from the R2 page of the Cloudflare dashboard.")}};
+            server.account = account;
+            server.jurisdiction = jurisdiction;
+            if (server.bucket.isEmpty())
+                server.bucket = bucket;
+        } else {
+            server.region = form.value("region").toString().trimmed();
+            server.endpoint = form.value("endpoint").toString().trimmed();
+            server.pathStyle = form.value("pathStyle").toBool();
+        }
+        if (const QString problem = server.problem(); !problem.isEmpty())
+            return {{"problem", problem}};
+        if (existing.isEmpty())
+            server.transfers = 6;
+        const QString id = m_servers.save(server);
+        const Server *saved = m_servers.find(id);
+        if (!secret.isEmpty())
+            m_servers.storeSecret(saved->secretAccount(), tr("Airlift: %1").arg(saved->label()), secret);
+        const QString token = form.value("token").toString().trimmed();
+        if (!token.isEmpty())
+            m_servers.storeSecret(saved->tokenAccount(), tr("Airlift: %1 session token").arg(saved->label()), token);
+        return {{"id", id}};
+    }
     server.host = form.value("host").toString().trimmed();
     server.user = form.value("user").toString();
     server.signIn = Server::SignIn(std::clamp(form.value("signIn").toInt(), 0, 2));
@@ -580,18 +640,63 @@ void Backend::undo() {
         });
 }
 
-void Backend::copyLink(int side) {
+void Backend::copyLink(int side, int seconds) {
     const QStringList names = pane(side)->selection();
     if (names.isEmpty())
         return;
-    // A server's sftp:// address, never with a password; a file:// one here.
     const Server *server = m_servers.find(pane(side)->source());
+    if (server && server->storage()) {
+        const Capabilities capabilities = pane(side)->connection()->capabilities();
+        if (!capabilities.has(Capabilities::PublicLink) && seconds <= 0) {
+            emit linkLifetimeWanted(side);
+            return;
+        }
+        QStringList paths;
+        for (const QString &name : names)
+            paths << pane(side)->pathOf(name);
+        auto links = std::make_shared<QStringList>();
+        const qint64 lasts = capabilities.has(Capabilities::PublicLink) ? 0 : seconds;
+        pane(side)->connection()->run<FsError>(
+            this,
+            [paths, lasts, links](FileSystem &fs, const CancelToken &token, RequestId) {
+                for (const QString &path : paths) {
+                    QString url;
+                    if (const FsError error = fs.link(path, lasts, url, token); error.failed())
+                        return error;
+                    *links << url;
+                }
+                return FsError();
+            },
+            [this, links, lasts](RequestId, const FsError &error) {
+                if (error.failed()) {
+                    emit notice(error.message, true, error.detail);
+                    return;
+                }
+                QGuiApplication::clipboard()->setText(links->join('\n'));
+                const QString copied = links->size() == 1 ? tr("Copied the link.") : tr("Copied %Ln links.", "", int(links->size()));
+                const QString lifetime = lasts >= 86400 ? tr("Anyone with it can download for %Ln days.", "", int(lasts / 86400))
+                                       : lasts > 0      ? tr("Anyone with it can download for %Ln hours.", "", int(lasts / 3600))
+                                                        : QString();
+                emit notice(lifetime.isEmpty() ? copied : copied + QLatin1Char(' ') + lifetime, false, {});
+            });
+        return;
+    }
+    // A server's sftp:// address, never with a password; a file:// one here.
     QStringList links;
     for (const QString &name : names)
         links << (server ? server->address(pane(side)->pathOf(name))
                          : QString::fromUtf8(QUrl::fromLocalFile(pane(side)->pathOf(name)).toEncoded()));
     QGuiApplication::clipboard()->setText(links.join('\n'));
     emit notice(links.size() == 1 ? tr("Copied the link.") : tr("Copied %Ln links.", "", int(links.size())), false, {});
+}
+
+int Backend::countItems(int side, const QString &name) {
+    const QString path = pane(side)->pathOf(name);
+    auto items = std::make_shared<qint64>(0);
+    const auto request = pane(side)->connection()->run<FsError>(
+        this, [path, items](FileSystem &fs, const CancelToken &token, RequestId) { return fs.count(path, *items, token); },
+        [this, items](RequestId id, const FsError &error) { emit counted(int(id), *items, error.message); });
+    return int(request.id);
 }
 
 void Backend::copyPath(int side) {

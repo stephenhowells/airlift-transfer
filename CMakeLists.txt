@@ -17,6 +17,8 @@ pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh>=0.11)
 pkg_check_modules(LIBSECRET REQUIRED IMPORTED_TARGET libsecret-1)
 # The transfer journal.
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
+# S3 and R2 (and, in phase 5, FTP).
+pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl>=7.80)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -26,7 +28,7 @@ add_library(airlift_core STATIC ${airlift_sources})
 target_include_directories(airlift_core PUBLIC src)
 target_link_libraries(airlift_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Concurrent Qt6::DBus
-  PkgConfig::LIBSSH PkgConfig::LIBSECRET PkgConfig::SQLITE3)
+  PkgConfig::LIBSSH PkgConfig::LIBSECRET PkgConfig::SQLITE3 PkgConfig::LIBCURL)
 target_compile_options(airlift_core PUBLIC -Wall -Wextra)
 
 add_executable(airlift-transfer src/main.cpp src/resources.qrc)
@@ -46,6 +48,12 @@ add_executable(airlift_sftp_tests tests/sftp_tests.cpp tests/sshd.h tests/fakess
 target_link_libraries(airlift_sftp_tests PRIVATE airlift_core Qt6::Test)
 add_test(NAME airlift_sftp_tests COMMAND airlift_sftp_tests)
 set_tests_properties(airlift_sftp_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+
+# Against tests/fakes3.py, a fake S3 that checks every signature itself.
+add_executable(airlift_s3_tests tests/s3_tests.cpp src/resources.qrc)
+target_link_libraries(airlift_s3_tests PRIVATE airlift_core Qt6::Test)
+add_test(NAME airlift_s3_tests COMMAND airlift_s3_tests)
+set_tests_properties(airlift_s3_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 
 # `cmake --install build --prefix ~/.local` puts the app in the launcher
 # before it is packaged; a package installs the same files under /usr.

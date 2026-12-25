@@ -12,7 +12,8 @@ mkdir -p "$out"
 
 work="$(mktemp -d)"
 sshd_pid=""
-trap '[[ -n $sshd_pid ]] && kill "$sshd_pid" 2>/dev/null; chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
+fake_pid=""
+trap '[[ -n $sshd_pid ]] && kill "$sshd_pid" 2>/dev/null; [[ -n $fake_pid ]] && kill "$fake_pid" 2>/dev/null; chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
 
 # Everything the panes show lives in one template home.
 template="$work/template"
@@ -93,6 +94,56 @@ for _ in $(seq 100); do
     sleep 0.05
 done
 
+# The bucket shots talk to tests/fakes3.py, which checks each signature as
+# S3 would. "Media" holds a small site and its backups; "Archive" is a
+# key that may open one bucket but not list them.
+cat > "$work/s3.json" <<'CONFIG'
+{"flavor": "aws",
+ "credentials": [{"accessKey": "AKIALOOKLOOKLOOK0001", "secretKey": "looksecret"},
+                 {"accessKey": "AKIALOOKSCOPED000001", "secretKey": "scopedsecret", "buckets": ["archive"], "listBuckets": false}],
+ "buckets": {"media": {}, "archive": {}}}
+CONFIG
+python3 -I "$root/tests/fakes3.py" "$work/s3.json" < <(sleep 1000000) > "$work/s3.port" &
+fake_pid=$!
+for _ in $(seq 100); do
+    [[ -s $work/s3.port ]] && break
+    sleep 0.05
+done
+s3="http://127.0.0.1:$(head -1 "$work/s3.port")"
+seed() {
+    curl -sf -X POST "$s3/__fake/objects" -H 'Content-Type: application/json' \
+        --data-binary "{\"bucket\": \"$1\", \"key\": \"$2\", \"size\": $3, \"lastModified\": \"2026-12-24T10:20:00Z\"}" >/dev/null
+}
+seed media "site/index.html" 18342
+seed media "site/assets/app.js" 412000
+seed media "photos/IMG_0001.jpg" 5300112
+seed media "photos/IMG_0002.jpg" 4800000
+seed media "photos/IMG_0003.jpg" 5120000
+seed media "backups/2026-12-24.tar.zst" 734003200
+seed media "empty/" 0
+seed media "Quarterly report – final.pdf" 1823406
+seed media "readme.txt" 1302
+seed media "café menu.txt" 812
+seed archive "2025/ledger.csv" 99000
+
+# Servers of each kind, the S3 one showing Media's bucket on the left.
+with_buckets() {
+    local home="$1" open="${2:-media}" path="${3:-/media}"
+    mkdir -p "$home/.config/airlift-transfer"
+    cat > "$home/.config/airlift-transfer/config.json" <<CONFIG
+{"servers": [
+  {"id": "media", "name": "Media", "protocol": "s3", "accessKey": "AKIALOOKLOOKLOOK0001", "endpoint": "$s3", "pathStyle": true, "bucket": "media"},
+  {"id": "archive", "name": "Archive", "protocol": "s3", "accessKey": "AKIALOOKSCOPED000001", "endpoint": "$s3", "pathStyle": true},
+  {"id": "assets", "name": "Site assets", "folder": "Clients", "protocol": "r2", "accessKey": "0f1e2d3c4b5a69788796a5b4c3d2e1f0", "account": "4a5b6c7d8e9f00112233445566778899", "jurisdiction": "eu", "bucket": "lindqvist-assets"},
+  {"id": "web-01", "name": "web-01", "protocol": "sftp", "host": "127.0.0.1", "port": $port, "user": "$(id -un)", "signIn": "automatic", "path": "$srv"}
+]}
+CONFIG
+    printf '{"server:media:secret": "looksecret", "server:archive:secret": "scopedsecret"}\n' > "$home/look-secrets.json"
+    printf '{"left": "%s", "leftSource": "%s", "right": "%s"}\n' "$path" "$open" "$home/Downloads" \
+        > "$home/.local/state/airlift-transfer/state.json"
+}
+buckets_scoped() { with_buckets "$1" archive /; }
+
 # A home that knows four servers, with the key, an SSH config to suggest
 # hosts from, and the server's host key as known_hosts holds it (or another
 # key, for `changed`; or none). Opens web-01, or the server named, in the
@@ -158,7 +209,7 @@ shot() {
     [[ -n $setup ]] && "$setup" "$home"
     env -u SSH_AUTH_SOCK HOME="$home" XDG_RUNTIME_DIR="$work/runtime-$name" XDG_CONFIG_HOME="$home/.config" \
         XDG_STATE_HOME="$home/.local/state" \
-        QT_QPA_PLATFORM=offscreen OMARCHY_LOOK_SCREENSHOT="$out/$name.png" \
+        QT_QPA_PLATFORM=offscreen OMARCHY_LOOK_SCREENSHOT="$out/$name.png" OMARCHY_LOOK_SECRETS="$home/look-secrets.json" \
         OMARCHY_LOOK_SIZE="$size" OMARCHY_LOOK_KEYS="$keys" \
         "$root/build/airlift-transfer" 2>"$work/$name.log" || { cat "$work/$name.log" >&2; exit 1; }
     chmod -R u+rwx "$home"
@@ -253,3 +304,11 @@ shot transfer-light 1280x800 "D Ctrl+A T" Videos Downloads videos
 shot transfer-tile 640x460 "Ctrl+A T" Videos Downloads videos
 shot conflict 1280x800 "End T" Documents Downloads conflict
 shot transfer-failed 1280x800 "J J T P" Downloads Documents/Shared read_only
+shot bucket 1280x800 "J J" "" "" with_buckets
+shot bucket-light 1280x800 "D J J" "" "" with_buckets
+shot bucket-tile 640x460 "J" "" "" with_buckets
+shot which-bucket 1280x800 "" "" "" buckets_scoped
+shot new-s3 1280x800 "N Shift+Tab Shift+Tab Space" "" "" with_buckets
+shot new-r2 1280x800 "N Shift+Tab Space" "" "" with_buckets
+shot link-lifetime 1280x800 "End C" "" "" with_buckets
+shot rename-folder 1280x800 "J J F2 Ctrl+A p i c t u r e s Return" "" "" with_buckets

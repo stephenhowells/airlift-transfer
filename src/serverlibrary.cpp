@@ -1,11 +1,14 @@
 #include "serverlibrary.h"
 
+#include <QPointer>
 #include <QUuid>
 
+#include "s3filesystem.h"
+
 ServerLibrary::ServerLibrary(SshSettings settings, std::shared_ptr<SecretStore> secrets, QObject *parent)
-    : QObject(parent), m_settings(std::move(settings)), m_secrets(std::move(secrets)) {
+    : QObject(parent), m_settings(std::move(settings)), m_secrets(std::make_shared<QueuedSecretStore>(secrets)) {
     m_secretsThread.setMaxThreadCount(1);
-    if (auto *keyring = dynamic_cast<KeyringSecretStore *>(m_secrets.get()))
+    if (auto *keyring = dynamic_cast<KeyringSecretStore *>(secrets.get()))
         keyring->unavailable = [this] { QMetaObject::invokeMethod(this, &ServerLibrary::keyringMissing, Qt::QueuedConnection); };
 }
 
@@ -44,7 +47,40 @@ Connection::Factory ServerLibrary::factory(const QString &id) const {
     const SshSettings settings = m_settings;
     Prompter *prompter = const_cast<Prompter *>(&m_prompter);
     SecretStore *secrets = m_secrets.get();
+    if (copy.storage()) {
+        // What a session learns (a bucket's region, the bucket a scoped key
+        // was given) is kept on the window's thread, without a reconnect.
+        QPointer<ServerLibrary> self = const_cast<ServerLibrary *>(this);
+        const QString id = copy.id;
+        const auto keep = [self, id](std::function<void(Server &)> change) {
+            QMetaObject::invokeMethod(self.data(), [self, id, change] {
+                if (self)
+                    self->remember(id, change);
+            }, Qt::QueuedConnection);
+        };
+        S3FileSystem::Hooks hooks;
+        hooks.regionFound = [keep](const QString &bucket, const QString &region) {
+            keep([bucket, region](Server &server) { server.regions.insert(bucket, region); });
+        };
+        hooks.bucketChosen = [keep](const QString &bucket) {
+            keep([bucket](Server &server) {
+                if (server.bucket.isEmpty())
+                    server.bucket = bucket;
+            });
+        };
+        return [copy, prompter, secrets, hooks] { return std::make_unique<S3FileSystem>(copy, prompter, secrets, hooks); };
+    }
     return [copy, settings, prompter, secrets] { return std::make_unique<SftpFileSystem>(copy, settings, prompter, secrets); };
+}
+
+void ServerLibrary::remember(const QString &id, const std::function<void(Server &)> &change) {
+    for (QList<Server> *list : {&m_servers, &m_visitors})
+        for (Server &server : *list)
+            if (server.id == id) {
+                change(server);
+                emit changed();
+                return;
+            }
 }
 
 Connection *ServerLibrary::connection(const QString &id) {
@@ -89,6 +125,10 @@ void ServerLibrary::remove(const QString &id) {
     if (!server)
         return;
     forgetSecret(server->passwordAccount());
+    if (server->storage()) {
+        forgetSecret(server->secretAccount());
+        forgetSecret(server->tokenAccount());
+    }
     m_servers.removeIf([&](const Server &s) { return s.id == id; });
     m_visitors.removeIf([&](const Server &s) { return s.id == id; });
     close(id);
@@ -115,13 +155,21 @@ void ServerLibrary::close(const QString &id) {
 }
 
 void ServerLibrary::storeSecret(const QString &account, const QString &label, const QString &secret) {
-    std::shared_ptr<SecretStore> secrets = m_secrets;
-    m_secretsThread.start([secrets, account, label, secret] { secrets->store(account, label, secret); });
+    std::shared_ptr<QueuedSecretStore> secrets = m_secrets;
+    const int ticket = secrets->queue(account, secret);
+    m_secretsThread.start([secrets, account, label, secret, ticket] {
+        secrets->store(account, label, secret);
+        secrets->settled(account, ticket);
+    });
 }
 
 void ServerLibrary::forgetSecret(const QString &account) {
-    std::shared_ptr<SecretStore> secrets = m_secrets;
-    m_secretsThread.start([secrets, account] { secrets->remove(account); });
+    std::shared_ptr<QueuedSecretStore> secrets = m_secrets;
+    const int ticket = secrets->queue(account, std::nullopt);
+    m_secretsThread.start([secrets, account, ticket] {
+        secrets->remove(account);
+        secrets->settled(account, ticket);
+    });
 }
 
 QJsonArray ServerLibrary::toJson() const {
@@ -135,7 +183,7 @@ void ServerLibrary::load(const QJsonArray &servers) {
     m_servers.clear();
     for (const QJsonValue &value : servers) {
         const Server server = Server::fromJson(value.toObject());
-        if (!server.id.isEmpty() && !server.host.isEmpty())
+        if (!server.id.isEmpty() && (server.storage() || !server.host.isEmpty()))
             m_servers << server;
     }
     emit changed();

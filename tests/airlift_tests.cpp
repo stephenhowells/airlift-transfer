@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QClipboard>
 #include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -27,6 +28,7 @@
 #include "secretstore.h"
 #include "singleinstance.h"
 #include "sshd.h"
+#include "fakes3.h"
 #include "swipegesture.h"
 #include "theme.h"
 #include "transfer.h"
@@ -1142,6 +1144,90 @@ private slots:
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
+    // A bucket, from the keyboard, against the fake S3: N with the S3
+    // fields, a key that can't list buckets asks which and remembers the
+    // answer, C asks how long a link lasts, and F2 on a folder says how
+    // many items it will copy before renaming them.
+    void windowAddsABucketAndWorksOnIt() {
+        const QString key = "AKIAFAKEFAKESCOPED01", secret = "scoped-secret";
+        FakeS3 fake({{"flavor", "aws"},
+                     {"credentials", QJsonArray{QJsonObject{{"accessKey", key}, {"secretKey", secret}, {"buckets", QJsonArray{"media"}},
+                                                            {"listBuckets", false}}}},
+                     {"buckets", QJsonObject{{"media", QJsonObject{}}}}},
+                    QFINDTESTDATA("fakes3.py"));
+        QVERIFY(fake.running());
+        fake.put("media", "photos/a.jpg", "a");
+        fake.put("media", "photos/b.jpg", "b");
+        fake.put("media", "readme.txt", "read me");
+
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left();
+        QTRY_COMPARE(left->model()->rowCount(), 3);
+
+        auto *form = w.popup("serverDialog");
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(form->property("visible").toBool());
+        form->setProperty("protocol", 1);
+        form->findChild<QObject *>("serverEndpoint")->setProperty("text", fake.endpoint());
+        form->findChild<QObject *>("serverPathStyle")->setProperty("checked", true);
+        form->findChild<QObject *>("serverSecret")->setProperty("text", secret);
+        form->findChild<QObject *>("serverName")->setProperty("text", "Media");
+        QTRY_VERIFY(form->findChild<QQuickItem *>("serverAccessKey")->hasActiveFocus());
+        typeText(window, key);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!form->property("visible").toBool());
+        const QString id = w.backend->servers().first().toMap().value("id").toString();
+        QCOMPARE(w.backend->servers().first().toMap().value("detail").toString(), QString("127.0.0.1"));
+
+        auto *signIn = w.popup("signIn");
+        QTRY_VERIFY(signIn->property("visible").toBool());
+        QCOMPARE(signIn->property("title").toString(), QString("Which bucket?"));
+        typeText(window, "media");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!signIn->property("visible").toBool());
+        QTRY_COMPARE(left->path(), QString("/media"));
+        QTRY_COMPARE(left->model()->rowCount(), 2);
+        QCOMPARE(left->protocol(), QString("S3"));
+        QTRY_COMPARE(w.backend->serverForm(id).value("bucket").toString(), QString("media"));
+
+        // C on a file: how long the link lasts, then a link that works.
+        left->setCurrentIndex(left->model()->find("readme.txt"));
+        QTest::keyClick(window, Qt::Key_C);
+        auto *picker = w.popup("picker");
+        QTRY_VERIFY(picker->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(QGuiApplication::clipboard()->text().contains("X-Amz-Expires=86400"));
+        QTRY_VERIFY(!picker->property("visible").toBool());
+        HttpClient http;
+        const HttpResponse got = http.perform({"GET", QGuiApplication::clipboard()->text().toUtf8(), {}, {}}, CancelToken());
+        QCOMPARE(got.status, 200);
+        QCOMPARE(got.body, QByteArray("read me"));
+
+        // F2 on a folder: the count first, then the copy.
+        auto *names = w.popup("nameDialog");
+        auto *confirm = w.popup("confirm");
+        left->setCurrentIndex(left->model()->find("photos"));
+        QTest::keyClick(window, Qt::Key_F2);
+        QTRY_VERIFY(names->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        typeText(window, "pictures");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(confirm->property("visible").toBool());
+        QCOMPARE(confirm->property("title").toString(), QString("Rename photos to pictures?"));
+        QCOMPARE(confirm->property("message").toString(),
+                 QString("Media can't rename a folder, so Airlift copies its 2 items to the new name, then deletes the originals."));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(left->model()->find("pictures") >= 0, true);
+        QCOMPARE(left->model()->find("photos"), -1);
+        QCOMPARE(fake.objects("media").value("pictures/b.jpg").value("size").toInt(), 1);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
     // A password typed into the server form goes to the keyring alone,
     // never to the settings, and goes from it when the server is removed.
     void aServerPasswordGoesOnlyToTheKeyring() {
@@ -1170,6 +1256,64 @@ private slots:
         backend.removeServer(id);
         QTRY_COMPARE(secrets->lookup(account), std::nullopt);
         QVERIFY(backend.servers().isEmpty());
+    }
+
+    // A bucket is kept across a restart: its fields in the settings, its
+    // secret key and session token in the keyring alone. An R2 address
+    // pasted whole gives the account, jurisdiction and bucket.
+    void aBucketIsKeptAcrossARestart() {
+        QTemporaryDir dir;
+        auto secrets = std::make_shared<MemorySecretStore>();
+        Backend::Ssh ssh;
+        ssh.settings.sshDir = dir.filePath(".ssh");
+        ssh.secrets = secrets;
+        const Backend::Folders folders{dir.filePath("config"), dir.filePath("state"), dir.path()};
+        QString s3, r2;
+        {
+            Backend backend(folders, ssh);
+            QCOMPARE(backend.saveServer({{"protocol", 1}, {"accessKey", "AKIAKEPT"}}).value("problem").toString(),
+                     QString("Type the secret access key."));
+            s3 = backend
+                     .saveServer({{"protocol", 1},
+                                  {"accessKey", "AKIAKEPT"},
+                                  {"secret", "sk-9f2-kept"},
+                                  {"token", "tok-41c-kept"},
+                                  {"region", "eu-west-1"},
+                                  {"endpoint", "https://s3.example.test"},
+                                  {"pathStyle", true}})
+                     .value("id")
+                     .toString();
+            r2 = backend
+                     .saveServer({{"protocol", 2},
+                                  {"account", "https://4a5b6c7d8e9f00112233445566778899.eu.r2.cloudflarestorage.com/assets"},
+                                  {"accessKey", "r2key"},
+                                  {"secret", "r2-secret-kept"}})
+                     .value("id")
+                     .toString();
+            QVERIFY(!s3.isEmpty() && !r2.isEmpty());
+            QTRY_COMPARE(secrets->lookup("server:" + s3 + ":secret"), std::optional<QString>("sk-9f2-kept"));
+            QTRY_COMPARE(secrets->lookup("server:" + s3 + ":token"), std::optional<QString>("tok-41c-kept"));
+        }
+        QFile config(dir.filePath("config/config.json"));
+        QVERIFY(config.open(QIODevice::ReadOnly));
+        const QByteArray saved = config.readAll();
+        QVERIFY(!saved.contains("kept\""));
+
+        Backend backend(folders, ssh);
+        QCOMPARE(backend.servers().size(), 2);
+        const QVariantMap form = backend.serverForm(s3);
+        QCOMPARE(form.value("protocol").toInt(), 1);
+        QCOMPARE(form.value("region").toString(), QString("eu-west-1"));
+        QCOMPARE(form.value("endpoint").toString(), QString("https://s3.example.test"));
+        QVERIFY(form.value("pathStyle").toBool());
+        const QVariantMap bucket = backend.serverForm(r2);
+        QCOMPARE(bucket.value("account").toString(), QString("4a5b6c7d8e9f00112233445566778899"));
+        QCOMPARE(bucket.value("jurisdiction").toString(), QString("eu"));
+        QCOMPARE(bucket.value("bucket").toString(), QString("assets"));
+
+        backend.removeServer(s3);
+        QTRY_COMPARE(secrets->lookup("server:" + s3 + ":secret"), std::nullopt);
+        QTRY_COMPARE(secrets->lookup("server:" + s3 + ":token"), std::nullopt);
     }
 
     // A folder that can't be opened says why and what to do, with the

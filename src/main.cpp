@@ -1,6 +1,9 @@
 // Airlift, a file transfer app for Omarchy.
 
 #include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeyEvent>
@@ -59,7 +62,15 @@ int main(int argc, char *argv[]) {
     Backend::Ssh ssh;
     if (looking) {
         ssh.settings.sshDir = QDir::homePath() + "/.ssh";
-        ssh.secrets = std::make_shared<MemorySecretStore>();
+        auto secrets = std::make_shared<MemorySecretStore>();
+        // A fixture's keyring, as {account: secret}, so a bucket opens
+        // without being asked for its key.
+        if (QFile file(qEnvironmentVariable("OMARCHY_LOOK_SECRETS")); file.open(QIODevice::ReadOnly)) {
+            const QJsonObject kept = QJsonDocument::fromJson(file.readAll()).object();
+            for (auto it = kept.begin(); it != kept.end(); ++it)
+                secrets->store(it.key(), {}, it.value().toString());
+        }
+        ssh.secrets = secrets;
     }
     Backend backend({}, ssh);
     // The panes swiped from one to the next in a narrow tile. Made before

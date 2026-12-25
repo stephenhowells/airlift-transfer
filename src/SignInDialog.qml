@@ -77,6 +77,8 @@ Dialog {
         background: null
     }
     onAboutToShow: dialog.focusFirst()
+    // Answered while it was still opening: close() then didn't take.
+    onOpened: if (backend.prompter.current.id === undefined) dialog.close()
     // Escape, or closing it, declines.
     onRejected: dialog.answer(false)
 

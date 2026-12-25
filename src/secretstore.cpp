@@ -94,3 +94,33 @@ void KeyringSecretStore::remove(const QString &account) {
     if (error)
         g_error_free(error);
 }
+
+std::optional<QString> QueuedSecretStore::lookup(const QString &account) {
+    {
+        QMutexLocker locker(&m_lock);
+        if (const auto found = m_pending.constFind(account); found != m_pending.constEnd())
+            return found->second;
+    }
+    return m_inner->lookup(account);
+}
+
+bool QueuedSecretStore::store(const QString &account, const QString &label, const QString &secret) {
+    return m_inner->store(account, label, secret);
+}
+
+void QueuedSecretStore::remove(const QString &account) {
+    m_inner->remove(account);
+}
+
+int QueuedSecretStore::queue(const QString &account, std::optional<QString> secret) {
+    QMutexLocker locker(&m_lock);
+    m_pending.insert(account, {++m_next, std::move(secret)});
+    return m_next;
+}
+
+void QueuedSecretStore::settled(const QString &account, int ticket) {
+    QMutexLocker locker(&m_lock);
+    // A later change to the same account is still on its way.
+    if (m_pending.value(account).first == ticket)
+        m_pending.remove(account);
+}

@@ -5,6 +5,7 @@
 #include <QString>
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 
 // Where passwords and key passphrases are kept: the desktop's keyring, and
@@ -49,4 +50,25 @@ private:
 
     std::atomic<bool> m_missing{false};
     MemorySecretStore m_memory;
+};
+
+// Another store, written to in the background: what is on its way in (or
+// out) is answered from here meanwhile, so a connection opened straight
+// after the form is saved finds the secret just typed.
+class QueuedSecretStore : public SecretStore {
+public:
+    explicit QueuedSecretStore(std::shared_ptr<SecretStore> inner) : m_inner(std::move(inner)) {}
+    std::optional<QString> lookup(const QString &account) override;
+    bool store(const QString &account, const QString &label, const QString &secret) override;
+    void remove(const QString &account) override;
+    // Before the write is started; settled() once it is done. An empty
+    // `secret` is a removal.
+    int queue(const QString &account, std::optional<QString> secret);
+    void settled(const QString &account, int ticket);
+
+private:
+    std::shared_ptr<SecretStore> m_inner;
+    QMutex m_lock;
+    QHash<QString, QPair<int, std::optional<QString>>> m_pending;
+    int m_next = 0;
 };

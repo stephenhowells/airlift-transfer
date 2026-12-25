@@ -124,7 +124,13 @@ public:
     Q_INVOKABLE int setPermissions(int side, const QString &name, int mode);
     Q_INVOKABLE void undo();
     // The file:// links, or the paths, of what is selected, to the clipboard.
-    Q_INVOKABLE void copyLink(int side);
+    // A server's sftp:// address, a file:// one here, or a bucket's link:
+    // its public address, or (asked first, with linkLifetimeWanted) a
+    // presigned one that lasts `seconds`.
+    Q_INVOKABLE void copyLink(int side, int seconds = 0);
+    // How many items are in a folder, answered with counted(): a bucket's
+    // folder is renamed by copying each of them.
+    Q_INVOKABLE int countItems(int side, const QString &name);
     Q_INVOKABLE void copyPath(int side);
     Q_INVOKABLE void copyText(const QString &text);
     Q_INVOKABLE void openFile(int side, const QString &name);
@@ -151,6 +157,9 @@ signals:
     void undoOffered(const QString &text);
     void answered(int request, const QString &error);
     void infoReady(int request, const QVariantMap &info);
+    void counted(int request, qint64 items, const QString &error);
+    // The link will be presigned: how long should it last?
+    void linkLifetimeWanted(int side);
     // A launch asked to show this folder, in the pane with the keyboard.
     void openRequested(const QString &path);
     // A launch asked to show a folder on a server (an sftp:// address).

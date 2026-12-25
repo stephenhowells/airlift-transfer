@@ -81,6 +81,9 @@ struct WriteOptions {
     bool direct = false;
     // Only for a direct write: whether to write over what is at `path`.
     bool replace = false;
+    // The whole file's size, when known: S3 decides from it whether to
+    // send it in parts, and how large.
+    qint64 size = -1;
 };
 
 // A file being written. Dropped without commit(), it removes its partial;
@@ -89,8 +92,9 @@ class WriteStream {
 public:
     virtual ~WriteStream() = default;
     virtual FsError write(const char *data, qint64 size, const CancelToken &token) = 0;
-    // Waits until everything written so far has landed (on a local disk,
-    // synced), and says how much that is: the point to carry on from.
+    // Says how much of what was written has landed (on a local disk,
+    // synced): the point to carry on from. Most wait for all of it; one
+    // sending parts in parallel says what has landed without waiting.
     virtual FsError flush(qint64 &landed, const CancelToken &token) = 0;
     // Puts the file at `path` (replacing what is there only with
     // `replace`), with the modified time and `mode` (07777, 0 for the
@@ -140,6 +144,18 @@ public:
     virtual FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
                              const CancelToken &token) = 0;
     virtual FsError openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) = 0;
+    // An address to share the item at: a public one, or one presigned for
+    // `seconds`. Only with the PublicLink or PresignedLink capability.
+    virtual FsError link(const QString &path, qint64 seconds, QString &url, const CancelToken &token) {
+        Q_UNUSED(path) Q_UNUSED(seconds) Q_UNUSED(url) Q_UNUSED(token)
+        return FsError(FsError::NotSupported, {});
+    }
+    // How many items a folder holds at every level, for a rename that has
+    // to copy each one (without CheapFolderRename).
+    virtual FsError count(const QString &path, qint64 &items, const CancelToken &token) {
+        Q_UNUSED(path) Q_UNUSED(items) Q_UNUSED(token)
+        return FsError(FsError::NotSupported, {});
+    }
 
     // Signs in if it has to, asking what it must through a Prompter. The
     // other methods call it themselves; the window calls it to learn home().

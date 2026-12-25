@@ -55,6 +55,13 @@ ApplicationWindow {
     // What a pane's file system can do (Capabilities in filesystem.h).
     readonly property int canChangePermissions: 2
     readonly property int canTrash: 512
+    readonly property int canRenameFolderQuickly: 2048
+    // A bucket's folder renamed by copying: the count asked first, then the
+    // rename once agreed to.
+    property int countRequest: -1
+    property int copyRenameRequest: -1
+    property var copyRename: null
+    property int linkSide: 0
 
     // "Today" moves on when the window comes forward.
     onActiveChanged: if (win.active) {
@@ -135,6 +142,13 @@ ApplicationWindow {
                 return
             }
             nameDialog.busy = true
+            const row = win.focused.model.find(name)
+            if (row >= 0 && win.focused.model.isFolder(row) && !(win.focused.capabilities & win.canRenameFolderQuickly)) {
+                // Say how much it will copy before starting.
+                win.copyRename = { side: side, name: name, newName: newName, where: win.focused.sourceName }
+                win.countRequest = backend.countItems(side, name)
+                return
+            }
             nameDialog.request = backend.rename(side, name, newName)
         }, { selectBase: true })
     }
@@ -293,7 +307,34 @@ ApplicationWindow {
         }
         function onUndoOffered(text) { toast.show(text, false, qsTr("Undo") + "  Z", () => backend.undo(), 8000) }
         function onUndoableChanged() { if (!backend.undoable) toast.dropAction() }
+        function onCounted(request, items, error) {
+            if (request !== win.countRequest || !nameDialog.visible)
+                return
+            nameDialog.busy = false
+            if (error !== "") {
+                nameDialog.error = error
+                return
+            }
+            nameDialog.close()
+            const job = win.copyRename
+            confirm.ask(qsTr("Rename %1 to %2?").arg(win.focusedView.shownName(job.name)).arg(job.newName),
+                        qsTr("%1 can't rename a folder, so Airlift copies its %Ln items to the new name, then deletes the originals.", "",
+                             items).arg(job.where),
+                        qsTr("Rename"), () => {
+                            win.copyRenameRequest = backend.rename(job.side, job.name, job.newName)
+                            toast.show(qsTr("Renaming %1…").arg(win.focusedView.shownName(job.name)), false)
+                        })
+        }
+        function onLinkLifetimeWanted(side) {
+            win.linkSide = side
+            picker.show([{ title: qsTr("1 hour"), detail: "", glyph: "", seconds: 3600 },
+                         { title: qsTr("1 day"), detail: "", glyph: "", seconds: 86400 },
+                         { title: qsTr("7 days"), detail: qsTr("The longest a link can last"), glyph: "", seconds: 604800 }],
+                        qsTr("Link lasts"), "")
+        }
         function onAnswered(request, error) {
+            if (request === win.copyRenameRequest && error !== "")
+                toast.show(error, true)
             if (nameDialog.visible && request === nameDialog.request) {
                 nameDialog.busy = false
                 if (error !== "")
@@ -692,7 +733,7 @@ ApplicationWindow {
     PickerDialog {
         id: picker
         objectName: "picker"
-        onPicked: (item) => backend.goTo(win.side, item.value)
+        onPicked: (item) => item.seconds ? backend.copyLink(win.linkSide, item.seconds) : backend.goTo(win.side, item.value)
     }
     InfoDialog {
         id: info

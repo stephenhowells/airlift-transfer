@@ -13,7 +13,7 @@
 #include "sftpfilesystem.h"
 
 // The servers the person keeps, and one browsing connection to each, made
-// on first use. Transfers will take connections of their own (phase 3).
+// on first use. Transfers take sessions of their own, from factory().
 // A changed or removed server's connection is replaced or closed, and
 // sourceChanged() lets the panes showing it pick up the new one (or leave)
 // before the old one goes.
@@ -65,9 +65,11 @@ signals:
 
 private:
     void close(const QString &id);
+    // Changes what is kept of a server without touching its connection.
+    void remember(const QString &id, const std::function<void(Server &)> &change);
 
     SshSettings m_settings;
-    std::shared_ptr<SecretStore> m_secrets;
+    std::shared_ptr<QueuedSecretStore> m_secrets;
     // The workers ask through it, so it outlives their connections.
     Prompter m_prompter;
     QThreadPool m_secretsThread;
