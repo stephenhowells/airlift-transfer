@@ -88,7 +88,7 @@ Designed now so phase 1 does not have to be torn up.
 - **Between servers:** a bounded ring (8 × 1 MiB) between the two connection threads. Memory stays below ring size plus parts in flight times part size.
 - **Progress is polled, not signalled.** Workers update atomic counters; a 100 ms timer, running only while transfers run, reads them, smooths speed over about 5 s, and sends one merged `dataChanged` to the transfer list and to any pane showing an arriving row. QML animates between readings.
 - **The signature moment:** once a job's conflict is settled, every pane showing the destination folder inserts the row in its sorted place with state Arriving. Its fill follows `progress` with a short animation, its text settles to full strength when verified, and a refresh never replaces an Arriving row. Only delegates in view exist, so only rows in view animate.
-- **Journal:** SQLite in WAL mode at `~/.local/state/airlift-transfer/journal.sqlite3` (0600), state changes written at once, progress checkpointed every 2 s or 8 MiB. Tables: `batch` (conflict answer, notified), `transfer` (endpoints, paths, source size, mtime and ETag, checkpoint, opaque resume state, write note, attempts, redacted error), `transfer_chunk` (multipart parts and their ETags), `abandoned_upload` (only uploads Airlift started). No secret goes in any column.
+- **Journal:** SQLite in WAL mode at `~/.local/state/airlift-transfer/journal.sqlite3` (0600), state changes written at once, progress checkpointed every 2 s or 64 MiB. Each local checkpoint waits for `fdatasync`; at every 8 MiB those waits held 512 MiB downloads to 63% of OpenSSH, so writeback starts early with `sync_file_range` every 8 MiB and the checkpoint waits only every 64 MiB. A crash repeats at most 64 MiB. Tables: `batch` (conflict answer, notified), `transfer` (endpoints, paths, source size, mtime and ETag, checkpoint, opaque resume state, write note, attempts, redacted error), `transfer_chunk` (multipart parts and their ETags), `abandoned_upload` (only uploads Airlift started). No secret goes in any column.
 
 ## 5. Risks
 
@@ -97,6 +97,14 @@ Designed now so phase 1 does not have to be torn up.
 3. **High: ProxyJump host keys.** libssh runs jump hosts on its own thread and, by default, rejects any jump host not already known and signs in with keys only. Install its verify and auth callbacks so they reach the same host-key and sign-in prompts.
 4. **Medium: false "host key changed".** A server that gains a new key type looks like a different key; prefer the key types already in `known_hosts` before applying the stop rule.
 5. **Medium: SFTP throughput.** Servers without `limits@openssh.com` cap reads at 32 KiB. Keep 16 to 64 requests in flight, sized to bandwidth × round trip, and measure the 80% gate on loopback, with the same cipher, and with 20 ms of added latency.
+   Measured in phase 3 (512 MiB on loopback, 256 MiB with 20 ms, both clients on AES-GCM, best of three, a 2-CPU orb):
+
+   | | Upload | Download |
+   |---|---|---|
+   | Loopback | 83–91% (about 380 MB/s) | 72–77% (about 350 MB/s) |
+   | 20 ms round trip | 105% | 114% |
+
+   Three things mattered. libssh needs `SSH_OPTIONS_NODELAY`, or downloads run at a tenth of the speed. Airlift prefers AES-GCM, which this hardware does in AES-NI, over libssh's default ChaCha20. And libssh gives each channel a fixed 2 MiB window that it reopens only in 1 MiB steps as the reader catches up, which held a download to 55% of OpenSSH at 20 ms, however many requests were in flight. A large download therefore reads alternately over a second SFTP channel on the same connection, with one channel when the server refuses another (`MaxSessions 1`). The loopback download stays under 80%, most likely because there the limit is CPU (removing every sync, or reading 256 KiB at a time, changed nothing): OpenSSH splits crypto and file writing between its `ssh` and `sftp` processes on two cores, where libssh decrypts, and Airlift writes and syncs, on one thread. Any real network link is slower than 350 MB/s, so it is the 20 ms row that users see. `AIRLIFT_BENCH=1 [AIRLIFT_BENCH_DELAY_MS=20] build/airlift_sftp_tests sendsAsFastAsOpenSsh` measures it again.
 6. **Medium: FTPS certificates.** curl documents certificate details with verification off; read them in a probe that does not sign in, and pin the accepted key. Spike early in phase 5.
 7. **Low: a hung network mount blocks the local browsing thread.** The pane says "Still reading…" after 2 s and the next request gets a fresh thread.
 8. **Low: `Match exec` in `~/.ssh/config` runs commands when libssh parses it.** The host list for the new-server form reads `Host` lines itself; libssh parses the config only when connecting.
@@ -131,7 +139,9 @@ Each is the quieter option, and cheap to change.
 - **Names are made visible:** control characters show as their Unicode control pictures (␊) and bidirectional controls as `‹U+202E›`, everywhere a name is shown.
 - **The `PortalFilePicker`** is copied in phase 2, where choosing a key file first needs it, and `RoundedCorners` in phase 6, for preview thumbnails; copying them now would leave them unused. The `Prompter`, the connection pool and the log redactor wait for phase 2 for the same reason.
 - **English only.** Every string is in `src/i18n/en.json`; Paper's Danish and Arabic catalogs are not carried over. Right-to-left layout is tested with Arabic chosen and no catalog.
-- **The `sftp` URL scheme is registered in phase 2, and `ftp` and `ftps` in phase 3,** each when Airlift can open it, through `MimeType=x-scheme-handler/…` in the `.desktop` file. Airlift never makes itself the default handler. A password in an address is ignored, and the addresses Airlift copies never hold one.
+- **The `sftp` URL scheme is registered in phase 2, and `ftp` and `ftps` in phase 5,** each when Airlift can open it, through `MimeType=x-scheme-handler/…` in the `.desktop` file. Airlift never makes itself the default handler. A password in an address is ignored, and the addresses Airlift copies never hold one.
+- **The transfer strip** names the file when one is moving; with several it says "3 files → Downloads" and their progress together, so the percentage and the time left describe the same thing. While a conflict waits it says "Waiting for your answer."
+- **Up to four transfers at once on this computer**; a server gets its own limit (3 by default, browsing included).
 - **The test and release workflows** and the AUR files arrive in phase 8, as the brief orders; `packaging/PKGBUILD`, which `bin/update` builds, comes with phase 1.
 
 ## Sources checked for this plan

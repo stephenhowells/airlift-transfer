@@ -33,7 +33,10 @@ public:
     // The id of a server matching an sftp:// address: a saved one, or one
     // kept for this session only.
     QString visitorFor(const Server &server);
+    // The browsing connection, made the first time it is asked for.
     Connection *connection(const QString &id);
+    // Makes a session of the server's own, for a transfer's thread.
+    Connection::Factory factory(const QString &id) const;
     bool connected(const QString &id) const;
 
     // Adds or replaces it (by id, which a new one gets here); its id.

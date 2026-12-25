@@ -135,7 +135,9 @@ int main(int argc, char *argv[]) {
         QTimer::singleShot(800 + keys.size() * 300 + delay, &app, [window, shot] {
             if (window)
                 window->grabWindow().save(shot);
-            QCoreApplication::quit();
+            // exit(), not quit(): quit() closes the window first, and a
+            // window with files still moving asks before it closes.
+            QCoreApplication::exit(0);
         });
     }
 

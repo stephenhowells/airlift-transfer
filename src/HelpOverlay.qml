@@ -99,6 +99,8 @@ Popup {
                             { keys: "Q", action: qsTr("Quit") }
                         ],
                         [
+                            { keys: "T", action: qsTr("Send to the other pane") },
+                            { keys: "P", action: qsTr("Transfers: Space pauses, X cancels, R retries") },
                             { keys: "I", action: qsTr("Info, then P for permissions") },
                             { keys: "F2", action: qsTr("Rename") },
                             { keys: "Shift  N", action: qsTr("New folder") },

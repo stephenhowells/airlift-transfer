@@ -5,6 +5,8 @@
         <file alias="ServerDialog.qml">ServerDialog.qml</file>
         <file alias="SignInDialog.qml">SignInDialog.qml</file>
         <file alias="PermissionsDialog.qml">PermissionsDialog.qml</file>
+        <file alias="TransferStrip.qml">TransferStrip.qml</file>
+        <file alias="ConflictDialog.qml">ConflictDialog.qml</file>
         <file alias="FilePane.qml">FilePane.qml</file>
         <file alias="Field.qml">Field.qml</file>
         <file alias="ConfirmDialog.qml">ConfirmDialog.qml</file>

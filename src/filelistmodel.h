@@ -14,6 +14,17 @@ struct SortOrder {
     bool operator==(const SortOrder &other) const { return field == other.field && descending == other.descending; }
 };
 
+// A row on its way into the folder a pane shows: it is listed at once, in
+// its sorted place, and fills as the bytes land (brief, section 4).
+struct Arrival {
+    QString name;
+    qint64 size = 0;
+    double progress = 0;
+    bool folder = false;
+    // Landed and checked: the row settles to full strength.
+    bool done = false;
+};
+
 // The rows of one pane: a folder's entries, folders first, in natural order
 // ("file2" before "file10"), less hidden files and those the filter leaves
 // out. Sorting and diffing run on the thread pool, since a folder may hold
@@ -31,7 +42,18 @@ class FileListModel : public QAbstractListModel {
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
 
 public:
-    enum Role { NameRole = Qt::UserRole + 1, DisplayNameRole, SizeRole, ModifiedRole, FolderRole, IconRole, MarkedRole };
+    enum Role {
+        NameRole = Qt::UserRole + 1,
+        DisplayNameRole,
+        SizeRole,
+        ModifiedRole,
+        FolderRole,
+        IconRole,
+        MarkedRole,
+        ArrivingRole,
+        ProgressRole,
+        ArrivedRole,
+    };
 
     explicit FileListModel(QObject *parent = nullptr);
 
@@ -55,6 +77,9 @@ public:
     // A new listing. `refresh` says it is the folder already shown, so rows
     // change in place; otherwise the model is reset.
     void setEntries(FileEntries entries, bool refresh);
+    // The rows arriving here. A new or finished one changes the rows (a
+    // refresh never drops one still arriving); progress only repaints.
+    void setArrivals(const QList<Arrival> &arrivals);
     void clear();
     SortOrder sortOrder() const { return m_order; }
     void setSortOrder(SortOrder order);
@@ -97,6 +122,11 @@ private:
     void apply(const Change &change);
     void pruneMarks();
 
+    // The listing as the file system gave it, before arrivals join it.
+    FileEntries withArrivals(FileEntries entries) const;
+    FileEntries m_listing;
+    bool m_listed = false;
+    QHash<QString, Arrival> m_arrivals;
     FileEntries m_all, m_rows;
     int m_hiddenCount = 0;
     SortOrder m_order;

@@ -1,6 +1,9 @@
 #include "backend.h"
 
 #include <QClipboard>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCall>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
@@ -87,6 +90,37 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
             m_stateSave.start();
         });
     }
+
+    TransferEngine::Ends ends;
+    ends.factory = [this](const QString &source) -> TransferSlot::Factory {
+        if (source.isEmpty())
+            return [] { return std::make_unique<LocalFileSystem>(); };
+        return m_servers.factory(source);
+    };
+    ends.label = [this](const QString &source) {
+        const Server *server = m_servers.find(source);
+        return server ? server->label() : tr("a server");
+    };
+    ends.limit = [this](const QString &source) {
+        const Server *server = m_servers.find(source);
+        return server ? server->transfers : 3;
+    };
+    ends.mayAsk = [this](const QString &source) {
+        const Server *server = m_servers.find(source);
+        return server && server->signIn == Server::Password;
+    };
+    m_transfers = std::make_unique<TransferEngine>(ends, m_folders.state + QStringLiteral("/journal.sqlite3"));
+    // Each pane lists what is arriving in the folder it shows, and fills
+    // those rows as the bytes land.
+    const auto showArrivals = [this] {
+        for (Pane *pane : {m_left, m_right})
+            pane->model()->setArrivals(m_transfers->arrivals(pane->source(), pane->path()));
+    };
+    connect(m_transfers.get(), &TransferEngine::arrivalsChanged, this, showArrivals);
+    connect(m_transfers.get(), &TransferEngine::progressChanged, this, showArrivals);
+    for (Pane *pane : {m_left, m_right})
+        connect(pane, &Pane::locationChanged, this, showArrivals);
+    connect(m_transfers.get(), &TransferEngine::folderChanged, this, &Backend::reloadFolder);
     // Where each pane was; at first, home beside Downloads.
     const QString downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     const auto saved = [&](const char *key, const QString &fallback) {
@@ -711,4 +745,47 @@ bool Backend::writePrivate(const QString &path, const QJsonObject &object) const
     QSaveFile file(path);
     file.setDirectWriteFallback(false);
     return file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(object).toJson()) >= 0 && file.commit();
+}
+
+void Backend::transfer(int side, const QStringList &names) {
+    Pane *from = pane(side), *to = pane(side == 1 ? 0 : 1);
+    if (names.isEmpty())
+        return;
+    if (to->path().isEmpty() || to->failed()) {
+        emit notice(tr("Open a folder in the other pane to send to."), true, {});
+        return;
+    }
+    if (from->source() == to->source() && from->path() == to->path()) {
+        emit notice(tr("The other pane shows this same folder. Open another folder there first."), true, {});
+        return;
+    }
+    QList<TransferEngine::Item> items;
+    for (const QString &name : names) {
+        const int row = from->model()->find(name);
+        if (row < 0)
+            continue;
+        const FileEntry &entry = from->model()->at(row);
+        const QString path = Paths::join(from->path(), name);
+        if (entry.isFolder() && from->source() == to->source() && (to->path() == path || to->path().startsWith(path + '/'))) {
+            emit notice(tr("%1 can't be sent into itself.").arg(FileEntry::visibleName(name)), true, {});
+            return;
+        }
+        items << TransferEngine::Item{name, entry.type == FileEntry::Folder, entry.size, entry.modified};
+    }
+    m_transfers->add(from->source(), from->path(), items, to->source(), to->path());
+}
+
+// org.freedesktop.Notifications, without waiting for an answer.
+void Backend::notifyDesktop(const QString &text) {
+    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.Notifications"),
+                                                          QStringLiteral("/org/freedesktop/Notifications"),
+                                                          QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("Notify"));
+    message << QStringLiteral("Airlift") << uint(0) << QStringLiteral("airlift-transfer") << QStringLiteral("Airlift") << text
+            << QStringList() << QVariantMap{{QStringLiteral("desktop-entry"), QStringLiteral("airlift-transfer")}} << int(-1);
+    QDBusConnection::sessionBus().asyncCall(message);
+}
+
+void Backend::quit() {
+    m_transfers->suspendAll();
+    QCoreApplication::quit();
 }

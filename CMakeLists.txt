@@ -15,6 +15,8 @@ find_package(PkgConfig REQUIRED)
 # SFTP, and the desktop's keyring (the Secret Service).
 pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh>=0.11)
 pkg_check_modules(LIBSECRET REQUIRED IMPORTED_TARGET libsecret-1)
+# The transfer journal.
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -24,7 +26,7 @@ add_library(airlift_core STATIC ${airlift_sources})
 target_include_directories(airlift_core PUBLIC src)
 target_link_libraries(airlift_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Concurrent Qt6::DBus
-  PkgConfig::LIBSSH PkgConfig::LIBSECRET)
+  PkgConfig::LIBSSH PkgConfig::LIBSECRET PkgConfig::SQLITE3)
 target_compile_options(airlift_core PUBLIC -Wall -Wextra)
 
 add_executable(airlift-transfer src/main.cpp src/resources.qrc)

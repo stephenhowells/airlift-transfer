@@ -17,7 +17,7 @@
 
 namespace {
 
-enum class Op { Open, Stat, MakeFolder, Rename, Restore, Permissions };
+enum class Op { Open, Stat, MakeFolder, Rename, Restore, Permissions, Read, Write };
 
 QString systemMessage(int error) {
     char buffer[256];
@@ -111,6 +111,8 @@ FsError LocalFileSystem::errnoError(int error, int action, const QString &path) 
         case Op::Rename: message = tr("You can't rename %1. Check this folder's permissions.").arg(name); break;
         case Op::Restore: message = tr("%1 can't be put back. Check its folder's permissions.").arg(name); break;
         case Op::Permissions: message = tr("You can't change the permissions of %1, because it isn't yours.").arg(name); break;
+        case Op::Read: message = tr("You can't read %1. Check its permissions.").arg(name); break;
+        case Op::Write: message = tr("You can't put files in this folder. Check its permissions."); break;
         }
     } else {
         switch (op) {
@@ -120,6 +122,8 @@ FsError LocalFileSystem::errnoError(int error, int action, const QString &path) 
         case Op::Rename: message = tr("%1 couldn't be renamed. Try again.").arg(name); break;
         case Op::Restore: message = tr("%1 couldn't be put back.").arg(name); break;
         case Op::Permissions: message = tr("The permissions of %1 couldn't be changed.").arg(name); break;
+        case Op::Read: message = tr("%1 couldn't be read. Try again.").arg(name); break;
+        case Op::Write: message = tr("%1 couldn't be written. Try again.").arg(name); break;
         }
     }
     return FsError(kind, message, systemMessage(error) + QStringLiteral(" (") + path + QLatin1Char(')'));
@@ -294,5 +298,195 @@ FsError LocalFileSystem::setPermissions(const QString &path, quint32 mode, const
         return FsError(FsError::Cancelled, {});
     if (::chmod(QFile::encodeName(path).constData(), mode & 07777) != 0)
         return errnoError(errno, int(Op::Permissions), path);
+    return {};
+}
+
+namespace {
+
+class LocalReadStream : public ReadStream {
+public:
+    explicit LocalReadStream(int fd) : m_fd(fd) {}
+    ~LocalReadStream() override { ::close(m_fd); }
+    qint64 read(char *buffer, qint64 size, FsError &error, const CancelToken &token) override {
+        if (token.stopped()) {
+            error = FsError(FsError::Cancelled, {});
+            return -1;
+        }
+        for (;;) {
+            const ssize_t got = ::read(m_fd, buffer, size_t(size));
+            if (got >= 0)
+                return got;
+            if (errno != EINTR) {
+                error = FsError(FsError::Other, LocalFileSystem::tr("A file couldn't be read. Try again."),
+                                systemMessage(errno));
+                return -1;
+            }
+        }
+    }
+
+private:
+    int m_fd;
+};
+
+// Writes beneath one folder, opened once, so a folder swapped for a link
+// while the file is written can't send the rest elsewhere.
+class LocalWriteStream : public WriteStream {
+    Q_DECLARE_TR_FUNCTIONS(LocalFileSystem)
+
+public:
+    LocalWriteStream(int folder, int fd, QString folderPath, QString written, bool direct, qint64 modified, qint64 size)
+        : m_folder(folder), m_fd(fd), m_folderPath(std::move(folderPath)), m_written(std::move(written)), m_direct(direct),
+          m_modified(modified), m_size(size) {}
+    ~LocalWriteStream() override { abort(false); }
+
+    FsError write(const char *data, qint64 size, const CancelToken &token) override {
+        if (token.stopped())
+            return FsError(FsError::Cancelled, {});
+        while (size > 0) {
+            const ssize_t put = ::write(m_fd, data, size_t(size));
+            if (put < 0) {
+                if (errno == EINTR)
+                    continue;
+                return failure(errno);
+            }
+            data += put;
+            size -= put;
+            m_size += put;
+        }
+        // Starts writing back what has piled up without waiting for it, so
+        // the sync at a checkpoint has little left to do.
+        if (m_size - m_started >= (8 << 20)) {
+            ::sync_file_range(m_fd, m_started, m_size - m_started, SYNC_FILE_RANGE_WRITE);
+            m_started = m_size;
+        }
+        return {};
+    }
+
+    FsError flush(qint64 &landed, const CancelToken &) override {
+        if (::fdatasync(m_fd) != 0)
+            return failure(errno);
+        landed = m_size;
+        return {};
+    }
+
+    FsError commit(const QString &path, bool replace, quint32 mode, const CancelToken &token) override {
+        if (token.stopped())
+            return FsError(FsError::Cancelled, {});
+        const QByteArray name = QFile::encodeName(Paths::name(path));
+        if (mode == 0) {
+            // As a new file is made: 0666 less the umask, read without
+            // changing it (umask() is process-wide, so never set here).
+            mode = 0644;
+            if (QFile status(QStringLiteral("/proc/self/status")); status.open(QIODevice::ReadOnly))
+                for (const QByteArray &line : status.readAll().split('\n'))
+                    if (line.startsWith("Umask:"))
+                        mode = 0666 & ~line.mid(6).trimmed().toUInt(nullptr, 8);
+        }
+        if (::fchmod(m_fd, mode & 07777) != 0 || ::fsync(m_fd) != 0)
+            return failure(errno);
+        if (m_modified > 0) {
+            const struct timespec times[2] = {{0, UTIME_OMIT}, {time_t(m_modified / 1000), long(m_modified % 1000) * 1000000}};
+            ::futimens(m_fd, times);
+        }
+        if (!m_direct) {
+            const QByteArray partial = QFile::encodeName(m_written);
+            const int rc = replace ? ::renameat(m_folder, partial.constData(), m_folder, name.constData())
+                                   : ::renameat2(m_folder, partial.constData(), m_folder, name.constData(), RENAME_NOREPLACE);
+            if (rc != 0) {
+                const int error = errno;
+                return LocalFileSystem::writeError(error, Paths::join(m_folderPath, Paths::name(path)));
+            }
+        }
+        ::close(m_fd);
+        ::close(m_folder);
+        m_fd = m_folder = -1;
+        return {};
+    }
+
+    void abort(bool keep) override {
+        if (m_fd < 0)
+            return;
+        ::close(m_fd);
+        if (!keep && !m_direct)
+            ::unlinkat(m_folder, QFile::encodeName(m_written).constData(), 0);
+        ::close(m_folder);
+        m_fd = m_folder = -1;
+    }
+
+    QString partial() const override { return m_direct ? QString() : m_written; }
+    QString note() const override { return {}; }
+
+private:
+    FsError failure(int error) const { return LocalFileSystem::writeError(error, Paths::join(m_folderPath, m_written)); }
+
+    int m_folder, m_fd;
+    QString m_folderPath, m_written;
+    bool m_direct;
+    qint64 m_modified;
+    qint64 m_size;
+    qint64 m_started = 0;
+};
+
+} // namespace
+
+FsError LocalFileSystem::writeError(int error, const QString &path) {
+    return errnoError(error, int(Op::Write), path);
+}
+
+FsError LocalFileSystem::openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
+                                  const CancelToken &token) {
+    if (token.stopped())
+        return FsError(FsError::Cancelled, {});
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errnoError(errno, int(Op::Read), path);
+    struct stat st;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return FsError(FsError::NotSupported, tr("%1 isn't a file, so it can't be sent.").arg(FileEntry::visibleName(Paths::name(path))));
+    }
+    if (offset > 0 && ::lseek(fd, offset, SEEK_SET) != offset) {
+        const int error = errno;
+        ::close(fd);
+        return errnoError(error, int(Op::Read), path);
+    }
+    stream = std::make_unique<LocalReadStream>(fd);
+    return {};
+}
+
+// The partial is made with O_EXCL beneath the destination folder and never
+// through a link, so nothing already there is written into.
+FsError LocalFileSystem::openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) {
+    if (token.stopped())
+        return FsError(FsError::Cancelled, {});
+    const QString folderPath = Paths::parent(options.path);
+    const int folder = ::open(QFile::encodeName(folderPath).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (folder < 0)
+        return errnoError(errno, int(Op::Write), options.path);
+    const QString written = options.direct ? Paths::name(options.path)
+                          : !options.partial.isEmpty() ? options.partial
+                                                       : partialName(Paths::name(options.path), options.id);
+    const QByteArray name = QFile::encodeName(written);
+    const bool resuming = !options.direct && !options.partial.isEmpty();
+    const int flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW | (resuming ? 0 : O_CREAT | O_EXCL);
+    const int fd = ::openat(folder, name.constData(), flags, 0600);
+    if (fd < 0) {
+        const int error = errno;
+        ::close(folder);
+        if (resuming && error == ENOENT)
+            return FsError(FsError::SourceChanged, tr("The partial file is gone, so this starts again."));
+        return errnoError(error, int(Op::Write), Paths::join(folderPath, written));
+    }
+    struct stat st;
+    // Carrying on: only into a file of its own, cut back to the point known
+    // to have landed; anything after it may have holes.
+    if (resuming && (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < options.offset
+                     || ::ftruncate(fd, options.offset) != 0 || ::lseek(fd, options.offset, SEEK_SET) != options.offset)) {
+        ::close(fd);
+        ::close(folder);
+        return FsError(FsError::SourceChanged, tr("The partial file is gone, so this starts again."));
+    }
+    stream = std::make_unique<LocalWriteStream>(folder, fd, folderPath, written, options.direct, options.modified,
+                                                resuming ? options.offset : 0);
     return {};
 }

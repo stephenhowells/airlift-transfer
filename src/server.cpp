@@ -31,6 +31,8 @@ QJsonObject Server::toJson() const {
         object.insert("keyFile", keyFile);
     if (!path.isEmpty())
         object.insert("path", path);
+    if (transfers != 3)
+        object.insert("transfers", transfers);
     return object;
 }
 
@@ -46,6 +48,7 @@ Server Server::fromJson(const QJsonObject &object) {
     server.signIn = signIn == QLatin1String("keyFile") ? KeyFile : signIn == QLatin1String("password") ? Password : Automatic;
     server.keyFile = object.value("keyFile").toString();
     server.path = object.value("path").toString();
+    server.transfers = std::clamp(object.value("transfers").toInt(3), 1, 10);
     return server;
 }
 

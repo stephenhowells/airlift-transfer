@@ -12,8 +12,10 @@
 #include <libssh/sftp.h>
 
 #include <array>
+#include <deque>
 #include <cstring>
 #include <vector>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 
@@ -75,6 +77,13 @@ QString keyTypeName(ssh_key key) {
 void applySettings(ssh_session session, const SshSettings &settings) {
     const long timeout = settings.timeoutSeconds;
     ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout);
+    // Without it, Nagle holds back libssh's small window adjustments and
+    // downloads crawl at a tenth of OpenSSH's speed.
+    const int noDelay = 1;
+    ssh_options_set(session, SSH_OPTIONS_NODELAY, &noDelay);
+    const char *ciphers = "aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr";
+    ssh_options_set(session, SSH_OPTIONS_CIPHERS_C_S, ciphers);
+    ssh_options_set(session, SSH_OPTIONS_CIPHERS_S_C, ciphers);
     if (!settings.sshDir.isEmpty()) {
         const QByteArray dir = QFile::encodeName(settings.sshDir);
         const bool processConfig = false;
@@ -113,6 +122,18 @@ SftpFileSystem::~SftpFileSystem() {
     close();
 }
 
+sftp_session SftpFileSystem::sideChannel() {
+    if (!m_sideSftp && !m_sideRefused) {
+        m_sideSftp = sftp_new(m_session);
+        if (m_sideSftp && sftp_init(m_sideSftp) != SSH_OK) {
+            sftp_free(m_sideSftp);
+            m_sideSftp = nullptr;
+        }
+        m_sideRefused = !m_sideSftp;
+    }
+    return m_sideSftp;
+}
+
 bool SftpFileSystem::connected() const {
     return m_sftp && m_session && ssh_is_connected(m_session);
 }
@@ -142,6 +163,11 @@ void SftpFileSystem::close() {
         m_jump = nullptr;
     }
     m_socket = -1;
+    ++m_generation;
+    if (m_sideSftp)
+        sftp_free(m_sideSftp);
+    m_sideSftp = nullptr;
+    m_sideRefused = false;
     if (m_sftp)
         sftp_free(m_sftp);
     m_sftp = nullptr;
@@ -702,6 +728,8 @@ FsError SftpFileSystem::sftpError(Op op, const QString &path) const {
         case Op::Rename: message = tr("You can't rename %1. Check this folder's permissions.").arg(name); break;
         case Op::Remove: message = tr("You can't delete %1. Check its folder's permissions.").arg(name); break;
         case Op::Permissions: message = tr("You can't change the permissions of %1, because it isn't yours.").arg(name); break;
+        case Op::Read: message = tr("You can't read %1. Check its permissions.").arg(name); break;
+        case Op::Write: message = tr("You can't put files in this folder. Check its permissions."); break;
         }
         return FsError(FsError::PermissionDenied, message, detail);
     }
@@ -714,6 +742,8 @@ FsError SftpFileSystem::sftpError(Op op, const QString &path) const {
         case Op::Rename: message = tr("%1 couldn't be renamed. Try again.").arg(name); break;
         case Op::Remove: message = tr("%1 couldn't be deleted. Try again.").arg(name); break;
         case Op::Permissions: message = tr("The permissions of %1 couldn't be changed.").arg(name); break;
+        case Op::Read: message = tr("%1 couldn't be read. Try again.").arg(name); break;
+        case Op::Write: message = tr("%1 couldn't be written. Try again.").arg(name); break;
         }
         return FsError(FsError::Other, message, detail);
     }
@@ -910,6 +940,382 @@ FsError SftpFileSystem::setPermissions(const QString &path, quint32 mode, const 
     return withConnection(token, false, [&]() -> FsError {
         if (sftp_chmod(m_sftp, path.toUtf8().constData(), mode_t(mode & 07777)) != SSH_OK)
             return sftpError(Op::Permissions, path);
+        return {};
+    });
+}
+
+// Reads keep several requests in flight, as OpenSSH's sftp does, so a link
+// with any latency stays full. Each is waited on before the file closes.
+class SftpReadStream : public ReadStream {
+public:
+    // `side`, when there is one, is the same file on the other channel:
+    // requests alternate between them, and answers are taken in order.
+    SftpReadStream(SftpFileSystem *fs, sftp_file file, sftp_file side, QString path, qint64 offset)
+        : m_fs(fs), m_files{file, side}, m_count(side ? 2 : 1), m_path(std::move(path)), m_generation(fs->m_generation),
+          m_offset(offset), m_requested(offset) {
+        sftp_limits_t limits = sftp_limits(fs->m_sftp);
+        m_chunk = limits ? std::clamp<qint64>(qint64(limits->max_read_length), 16384, 64 * 1024) : 32768;
+        sftp_limits_free(limits);
+        m_buffer.resize(m_chunk);
+    }
+    ~SftpReadStream() override {
+        if (!alive())
+            return;
+        drain();
+        for (int i = 0; i < m_count; ++i)
+            sftp_close(m_files[i]);
+    }
+
+    qint64 read(char *buffer, qint64 size, FsError &error, const CancelToken &token) override {
+        if (token.stopped()) {
+            error = FsError(FsError::Cancelled, {});
+            return -1;
+        }
+        if (m_readyAt < m_ready) {
+            const qint64 n = std::min(size, m_ready - m_readyAt);
+            std::memcpy(buffer, m_buffer.constData() + m_readyAt, size_t(n));
+            m_readyAt += n;
+            return n;
+        }
+        if (m_end)
+            return 0;
+        if (!alive()) {
+            error = m_fs->lost();
+            return -1;
+        }
+        while (!m_end && int(m_inflight.size()) < Window * m_count) {
+            sftp_aio aio = nullptr;
+            sftp_file file = m_files[(m_requested / m_chunk) % m_count];
+            sftp_seek64(file, quint64(m_requested));
+            if (sftp_aio_begin_read(file, size_t(m_chunk), &aio) == SSH_ERROR) {
+                error = m_fs->sftpError(SftpFileSystem::Op::Read, m_path);
+                return -1;
+            }
+            m_inflight.push_back(aio);
+            m_requested += m_chunk;
+        }
+        sftp_aio aio = m_inflight.front();
+        m_inflight.pop_front();
+        // Straight into the caller's buffer when it has room for a whole
+        // answer, saving a copy of every byte.
+        const bool direct = size >= m_chunk;
+        const ssize_t got = sftp_aio_wait_read(&aio, direct ? buffer : m_buffer.data(), size_t(m_chunk));
+        if (got < 0) {
+            error = m_fs->sftpError(SftpFileSystem::Op::Read, m_path);
+            return -1;
+        }
+        if (got == 0) {
+            m_end = true;
+            drain();
+            return 0;
+        }
+        m_offset += got;
+        if (got < m_chunk) {
+            // A short read: the requests behind it are for later bytes, so
+            // they are thrown away and asked for again from here.
+            drain();
+            m_requested = m_offset;
+        }
+        if (direct)
+            return got;
+        m_ready = got;
+        m_readyAt = 0;
+        return read(buffer, size, error, token);
+    }
+
+private:
+    // 32 × 64 KiB fills a channel's 2 MiB window.
+    static constexpr int Window = 32;
+    bool alive() const { return m_generation == m_fs->m_generation && m_fs->connected(); }
+    void drain() {
+        std::vector<char> scratch(static_cast<size_t>(m_chunk));
+        while (!m_inflight.empty()) {
+            sftp_aio aio = m_inflight.front();
+            m_inflight.pop_front();
+            if (alive())
+                sftp_aio_wait_read(&aio, scratch.data(), scratch.size());
+            else
+                sftp_aio_free(aio);
+        }
+    }
+
+    SftpFileSystem *m_fs;
+    sftp_file m_files[2];
+    int m_count;
+    QString m_path;
+    int m_generation;
+    qint64 m_offset, m_requested;
+    qint64 m_chunk = 32768;
+    QByteArray m_buffer;
+    qint64 m_ready = 0, m_readyAt = 0;
+    bool m_end = false;
+    std::deque<sftp_aio> m_inflight;
+};
+
+class SftpWriteStream : public WriteStream {
+    Q_DECLARE_TR_FUNCTIONS(SftpFileSystem)
+
+public:
+    SftpWriteStream(SftpFileSystem *fs, sftp_file file, QString folder, QString written, bool direct, qint64 modified,
+                    qint64 offset, QString note)
+        : m_fs(fs), m_file(file), m_folder(std::move(folder)), m_written(std::move(written)), m_direct(direct),
+          m_modified(modified), m_generation(fs->m_generation), m_sent(offset), m_landed(offset), m_note(std::move(note)) {
+        sftp_limits_t limits = sftp_limits(fs->m_sftp);
+        m_chunk = limits ? std::clamp<qint64>(qint64(limits->max_write_length), 16384, 256 * 1024) : 32768;
+        sftp_limits_free(limits);
+    }
+    ~SftpWriteStream() override { abort(false); }
+
+    FsError write(const char *data, qint64 size, const CancelToken &token) override {
+        if (token.stopped())
+            return FsError(FsError::Cancelled, {});
+        // Whole requests go straight from the caller's bytes; only a tail
+        // shorter than one waits for more.
+        if (!m_pending.isEmpty()) {
+            const qint64 topUp = std::min(size, m_chunk - qint64(m_pending.size()));
+            m_pending.append(data, topUp);
+            data += topUp;
+            size -= topUp;
+            if (m_pending.size() < m_chunk)
+                return {};
+            if (const FsError error = send(m_pending.constData(), m_chunk); error.failed())
+                return error;
+            m_pending.clear();
+        }
+        while (size >= m_chunk) {
+            if (const FsError error = send(data, m_chunk); error.failed())
+                return error;
+            data += m_chunk;
+            size -= m_chunk;
+        }
+        m_pending.append(data, size);
+        return {};
+    }
+
+    FsError flush(qint64 &landed, const CancelToken &) override {
+        if (!m_pending.isEmpty()) {
+            if (const FsError error = send(m_pending.constData(), m_pending.size()); error.failed())
+                return error;
+            m_pending.clear();
+        }
+        while (!m_inflight.empty())
+            if (const FsError error = waitOne(); error.failed())
+                return error;
+        landed = m_landed;
+        return {};
+    }
+
+    FsError commit(const QString &path, bool replace, quint32 mode, const CancelToken &token) override {
+        if (token.stopped())
+            return FsError(FsError::Cancelled, {});
+        if (m_file) {
+            qint64 landed = 0;
+            if (const FsError error = flush(landed, token); error.failed())
+                return error;
+            if (!alive())
+                return m_fs->lost();
+            sftp_close(m_file);
+            m_file = nullptr;
+            const QByteArray written = writtenPath().toUtf8();
+            sftp_attributes_struct attributes{};
+            attributes.flags = SSH_FILEXFER_ATTR_PERMISSIONS;
+            attributes.permissions = mode ? mode & 07777 : 0644;
+            if (m_modified > 0) {
+                attributes.flags |= SSH_FILEXFER_ATTR_ACMODTIME;
+                attributes.atime = attributes.mtime = uint32_t(m_modified / 1000);
+            }
+            // Not every server lets the time or mode be set; the file is
+            // still whole without them.
+            sftp_setstat(m_fs->m_sftp, written.constData(), &attributes);
+        }
+        if (m_direct) {
+            m_committed = true;
+            return {};
+        }
+        if (!alive())
+            return m_fs->lost();
+        sftp_session sftp = m_fs->m_sftp;
+        const QByteArray from = writtenPath().toUtf8(), to = path.toUtf8();
+        const QString name = FileEntry::visibleName(Paths::name(path));
+        const auto taken = [&] {
+            sftp_attributes existing = sftp_lstat(sftp, to.constData());
+            sftp_attributes_free(existing);
+            return existing != nullptr;
+        };
+        const FsError exists(FsError::Exists, tr("There's already an item named %1 here. Choose another name.").arg(name));
+        if (replace) {
+            // posix-rename swaps the file in at once; plain SFTP rename
+            // won't replace, so the old file goes first.
+            if (!sftp_extension_supported(sftp, "posix-rename@openssh.com", "1") && taken()) {
+                if (sftp_unlink(sftp, to.constData()) != SSH_OK)
+                    return m_fs->sftpError(SftpFileSystem::Op::Write, path);
+                addNote(tr("Replaced in two steps: %1 can't swap a file in at once.").arg(m_fs->m_server.label()));
+            }
+            if (sftp_rename(sftp, from.constData(), to.constData()) != SSH_OK)
+                return m_fs->sftpError(SftpFileSystem::Op::Write, path);
+        } else if (sftp_extension_supported(sftp, "hardlink@openssh.com", "1")) {
+            // A link fails if the name is taken, with nothing in between.
+            if (sftp_hardlink(sftp, from.constData(), to.constData()) != SSH_OK)
+                return taken() ? exists : m_fs->sftpError(SftpFileSystem::Op::Write, path);
+            sftp_unlink(sftp, from.constData());
+        } else {
+            if (taken())
+                return exists;
+            if (sftp_rename(sftp, from.constData(), to.constData()) != SSH_OK)
+                return taken() ? exists : m_fs->sftpError(SftpFileSystem::Op::Write, path);
+        }
+        m_committed = true;
+        return {};
+    }
+
+    void abort(bool keep) override {
+        if (m_committed || m_aborted)
+            return;
+        m_aborted = true;
+        if (!alive())
+            return;
+        drain();
+        if (m_file)
+            sftp_close(m_file);
+        m_file = nullptr;
+        if (!keep && !m_direct)
+            sftp_unlink(m_fs->m_sftp, writtenPath().toUtf8().constData());
+    }
+
+    QString partial() const override { return m_direct ? QString() : m_written; }
+    QString note() const override { return m_note; }
+
+private:
+    static constexpr int Window = 16;
+    bool alive() const { return m_generation == m_fs->m_generation && m_fs->connected(); }
+    QString writtenPath() const { return Paths::join(m_folder, m_written); }
+    void addNote(const QString &note) { m_note = m_note.isEmpty() ? note : m_note + QLatin1Char(' ') + note; }
+
+    // libssh has copied `data` into its packet by the time this returns.
+    FsError send(const char *data, qint64 size) {
+        if (!alive())
+            return m_fs->lost();
+        if (int(m_inflight.size()) >= Window)
+            if (const FsError error = waitOne(); error.failed())
+                return error;
+        sftp_aio aio = nullptr;
+        if (sftp_aio_begin_write(m_file, data, size_t(size), &aio) == SSH_ERROR)
+            return m_fs->sftpError(SftpFileSystem::Op::Write, writtenPath());
+        m_sent += size;
+        m_inflight.push_back({aio, m_sent});
+        return {};
+    }
+    // Requests are answered in order, so what has landed is everything up
+    // to the end of the last one answered.
+    FsError waitOne() {
+        auto [aio, end] = m_inflight.front();
+        m_inflight.pop_front();
+        if (sftp_aio_wait_write(&aio) == SSH_ERROR) {
+            drain();
+            return m_fs->sftpError(SftpFileSystem::Op::Write, writtenPath());
+        }
+        m_landed = end;
+        return {};
+    }
+    void drain() {
+        while (!m_inflight.empty()) {
+            sftp_aio aio = m_inflight.front().first;
+            m_inflight.pop_front();
+            if (alive())
+                sftp_aio_wait_write(&aio);
+            else
+                sftp_aio_free(aio);
+        }
+    }
+
+    SftpFileSystem *m_fs;
+    sftp_file m_file;
+    QString m_folder, m_written;
+    bool m_direct;
+    qint64 m_modified;
+    int m_generation;
+    qint64 m_sent, m_landed;
+    QString m_note;
+    qint64 m_chunk = 32768;
+    QByteArray m_pending;
+    std::deque<std::pair<sftp_aio, qint64>> m_inflight;
+    bool m_committed = false, m_aborted = false;
+};
+
+FsError SftpFileSystem::openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
+                                 const CancelToken &token) {
+    return withConnection(token, true, [&]() -> FsError {
+        const QByteArray file = path.toUtf8();
+        sftp_attributes attributes = sftp_stat(m_sftp, file.constData());
+        if (!attributes)
+            return sftpError(Op::Read, path);
+        const bool regular = attributes->type == SSH_FILEXFER_TYPE_REGULAR;
+        const quint64 size = attributes->size;
+        sftp_attributes_free(attributes);
+        if (!regular)
+            return FsError(FsError::NotSupported, tr("%1 isn't a file, so it can't be sent.").arg(FileEntry::visibleName(Paths::name(path))));
+        sftp_file handle = sftp_open(m_sftp, file.constData(), O_RDONLY, 0);
+        if (!handle)
+            return sftpError(Op::Read, path);
+        // Past a few windows' worth, the file is read over both channels.
+        sftp_file side = nullptr;
+        if (size > quint64(offset) + (16 << 20))
+            if (sftp_session channel = sideChannel())
+                side = sftp_open(channel, file.constData(), O_RDONLY, 0);
+        stream = std::make_unique<SftpReadStream>(this, handle, side, path, offset);
+        return {};
+    });
+}
+
+FsError SftpFileSystem::openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) {
+    return withConnection(token, true, [&]() -> FsError {
+        const QString folder = Paths::parent(options.path);
+        const bool resuming = !options.direct && !options.partial.isEmpty();
+        QString written = options.direct ? Paths::name(options.path)
+                        : resuming      ? options.partial
+                                        : partialName(Paths::name(options.path), options.id);
+        QString note;
+        sftp_file handle = nullptr;
+        if (resuming) {
+            // Only into a file of its own, cut back to the point known to
+            // have landed; anything after it may have holes.
+            const QByteArray path = Paths::join(folder, written).toUtf8();
+            sftp_attributes existing = sftp_lstat(m_sftp, path.constData());
+            const bool usable = existing && existing->type == SSH_FILEXFER_TYPE_REGULAR && qint64(existing->size) >= options.offset;
+            sftp_attributes_free(existing);
+            if (!usable)
+                return FsError(FsError::SourceChanged, tr("The partial file is gone, so this starts again."));
+            sftp_attributes_struct size{};
+            size.flags = SSH_FILEXFER_ATTR_SIZE;
+            size.size = quint64(options.offset);
+            if (sftp_setstat(m_sftp, path.constData(), &size) != SSH_OK
+                || !(handle = sftp_open(m_sftp, path.constData(), O_WRONLY, 0))
+                || sftp_seek64(handle, quint64(options.offset)) != 0) {
+                if (handle)
+                    sftp_close(handle);
+                return FsError(FsError::SourceChanged, tr("The partial file couldn't be carried on, so this starts again."));
+            }
+        } else {
+            const int flags = O_WRONLY | O_CREAT | (options.direct && options.replace ? O_TRUNC : O_EXCL);
+            handle = sftp_open(m_sftp, Paths::join(folder, written).toUtf8().constData(), flags, 0600);
+            // Upload-only folders take a file but no temporary one beside it.
+            if (!handle && !options.direct && sftp_get_error(m_sftp) == SSH_FX_PERMISSION_DENIED) {
+                written = Paths::name(options.path);
+                handle = sftp_open(m_sftp, options.path.toUtf8().constData(),
+                                   O_WRONLY | O_CREAT | (options.replace ? O_TRUNC : O_EXCL), 0644);
+                note = tr("Written directly: %1 doesn't allow a temporary file in this folder.").arg(m_server.label());
+                if (handle) {
+                    stream = std::make_unique<SftpWriteStream>(this, handle, folder, written, true, options.modified, 0, note);
+                    return {};
+                }
+            }
+            if (!handle)
+                return sftpError(Op::Write, Paths::join(folder, written));
+            if (options.direct)
+                note = tr("Written directly: %1 doesn't allow a temporary file in this folder.").arg(m_server.label());
+        }
+        stream = std::make_unique<SftpWriteStream>(this, handle, folder, written, options.direct, options.modified,
+                                                   resuming ? options.offset : 0, note);
         return {};
     });
 }

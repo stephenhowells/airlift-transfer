@@ -57,6 +57,62 @@ public:
     virtual void add(const FileEntries &entries) = 0;
 };
 
+// A file's bytes, read in order from where it was opened.
+class ReadStream {
+public:
+    virtual ~ReadStream() = default;
+    // Up to `size` bytes into `buffer`; 0 at the end, -1 with `error` set.
+    virtual qint64 read(char *buffer, qint64 size, FsError &error, const CancelToken &token) = 0;
+};
+
+// How a file is written: into a hidden partial file beside `path`, renamed
+// into place by commit(), or straight into `path` where the folder allows
+// no partial (`direct`, or a server that refuses one).
+struct WriteOptions {
+    QString path;
+    // Names the partial file, so a transfer finds its own again.
+    QString id;
+    // Carrying on: the partial a previous attempt left, and how much of it
+    // was known to be written. The rest is cut off and written again.
+    QString partial;
+    qint64 offset = 0;
+    // Milliseconds since the epoch, set on the finished file; 0 for none.
+    qint64 modified = 0;
+    bool direct = false;
+    // Only for a direct write: whether to write over what is at `path`.
+    bool replace = false;
+};
+
+// A file being written. Dropped without commit(), it removes its partial;
+// abort(true) keeps it to carry on from next time.
+class WriteStream {
+public:
+    virtual ~WriteStream() = default;
+    virtual FsError write(const char *data, qint64 size, const CancelToken &token) = 0;
+    // Waits until everything written so far has landed (on a local disk,
+    // synced), and says how much that is: the point to carry on from.
+    virtual FsError flush(qint64 &landed, const CancelToken &token) = 0;
+    // Puts the file at `path` (replacing what is there only with
+    // `replace`), with the modified time and `mode` (07777, 0 for the
+    // usual). Fails with Exists, keeping the partial, if `path` is taken.
+    virtual FsError commit(const QString &path, bool replace, quint32 mode, const CancelToken &token) = 0;
+    virtual void abort(bool keep) = 0;
+    // The partial file's name in its folder; empty when written directly.
+    virtual QString partial() const = 0;
+    // Anything the transfer's details should say about how it was written.
+    virtual QString note() const = 0;
+};
+
+// The hidden partial a transfer writes beside `name`, short enough for any
+// file system's 255-byte limit.
+inline QString partialName(const QString &name, const QString &id) {
+    const QString suffix = QLatin1Char('.') + id + QStringLiteral(".airlift-part");
+    QString kept = name;
+    while (!kept.isEmpty() && (QLatin1Char('.') + kept + suffix).toUtf8().size() > 255)
+        kept.chop(kept.size() > 1 && kept.at(kept.size() - 1).isLowSurrogate() ? 2 : 1);
+    return QLatin1Char('.') + kept + suffix;
+}
+
 // One place files live: the local disk, or a server. Every method blocks,
 // and runs only on the thread of the Connection that owns it, so a
 // protocol's state never needs a lock. Paths are absolute, with '/'.
@@ -80,6 +136,10 @@ public:
     virtual FsError remove(const QStringList &paths, const CancelToken &token) = 0;
     // Permission bits (07777). Only with the Permissions capability.
     virtual FsError setPermissions(const QString &path, quint32 mode, const CancelToken &token) = 0;
+    // A file to read from `offset`, following a link to it.
+    virtual FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
+                             const CancelToken &token) = 0;
+    virtual FsError openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) = 0;
 
     // Signs in if it has to, asking what it must through a Prompter. The
     // other methods call it themselves; the window calls it to learn home().

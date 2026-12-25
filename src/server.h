@@ -32,6 +32,9 @@ public:
     QString keyFile;
     // Where to start; empty for the user's home on the server.
     QString path;
+    // Sessions transfers may open at once, besides browsing; servers limit
+    // them, and fewer are used if one is refused.
+    int transfers = 3;
 
     QString label() const { return name.isEmpty() ? host : name; }
     QString passwordAccount() const { return QStringLiteral("server:") + id + QStringLiteral(":password"); }

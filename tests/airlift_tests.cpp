@@ -1,8 +1,10 @@
+#include <QCryptographicHash>
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -27,6 +29,7 @@
 #include "sshd.h"
 #include "swipegesture.h"
 #include "theme.h"
+#include "transfer.h"
 #include "translator.h"
 #include "wheelclock.h"
 
@@ -210,6 +213,120 @@ void makeHome(const QString &home) {
     write(home + "/Code/site/notes.md", QByteArray(3000, 'x'));
     write(home + "/Code/site/.env", "SECRET=no\n");
     write(home + "/Downloads/hero.mp4", QByteArray(4096, 'v'));
+}
+
+// A file of `size` bytes no two runs share, so a stale copy can't pass.
+QByteArray noise(qint64 size, quint32 seed) {
+    QByteArray bytes(size, Qt::Uninitialized);
+    quint32 x = seed * 2654435761u + 1;
+    for (qint64 i = 0; i < size; ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        bytes[i] = char(x);
+    }
+    return bytes;
+}
+
+// The same for a file too big to build in memory, a megabyte at a time.
+bool bigFile(const QString &path, qint64 size, quint64 seed) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+        return false;
+    quint64 x = seed * 0x9E3779B97F4A7C15ull + 1;
+    std::vector<quint64> block(1 << 17);
+    for (qint64 left = size; left > 0;) {
+        for (quint64 &word : block) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            word = x;
+        }
+        const qint64 n = std::min<qint64>(left, qint64(block.size() * sizeof(quint64)));
+        if (file.write(reinterpret_cast<const char *>(block.data()), n) != n)
+            return false;
+        left -= n;
+    }
+    return true;
+}
+
+QByteArray sha256(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(&file);
+    return hash.result().toHex();
+}
+
+// runTransfer between two local paths, on this thread. `stopAt` cancels or
+// suspends the token at the first checkpoint past that many bytes.
+struct LocalSend {
+    TransferPlan plan;
+    QList<qint64> checkpoints;
+    TransferOutcome run(qint64 stopAt = -1, bool suspend = false) {
+        LocalFileSystem source, dest;
+        TransferProgress progress;
+        CancelToken token;
+        const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified) {
+            checkpoints << landed;
+            plan.partial = partial;
+            plan.checkpoint = landed;
+            plan.size = size;
+            plan.modified = modified;
+            if (stopAt >= 0 && landed > stopAt)
+                suspend ? token.suspend() : token.cancel();
+        };
+        return runTransfer(source, dest, plan, progress, sink, token);
+    }
+};
+
+// A queue on this computer alone, its journal at `journal`. `local` makes
+// its sessions, so a test can make one fail.
+std::unique_ptr<TransferEngine> localEngine(const QString &journal, TransferSlot::Factory local = {}) {
+    if (!local)
+        local = [] { return std::make_unique<LocalFileSystem>(); };
+    TransferEngine::Ends ends;
+    ends.factory = [local](const QString &) { return local; };
+    ends.label = [](const QString &) { return QString("a server"); };
+    return std::make_unique<TransferEngine>(ends, journal);
+}
+
+// Refuses to write the first `failures` times, as a dropped connection does.
+struct FlakyFileSystem : LocalFileSystem {
+    std::shared_ptr<std::atomic<int>> failures;
+    explicit FlakyFileSystem(std::shared_ptr<std::atomic<int>> failures) : failures(std::move(failures)) {}
+    FsError openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) override {
+        if (failures->fetch_sub(1) > 0)
+            return FsError(FsError::Network, "The connection to a server dropped.");
+        return LocalFileSystem::openWrite(options, stream, token);
+    }
+};
+
+// The app's Backend without a window, in `home`, as main.cpp makes it.
+std::unique_ptr<Backend> headlessBackend(const QString &home) {
+    Backend::Ssh ssh;
+    ssh.settings.sshDir = home + "/.ssh";
+    ssh.settings.identityAgent = home + "/.ssh/no-agent";
+    ssh.secrets = std::make_shared<MemorySecretStore>();
+    return std::make_unique<Backend>(
+        Backend::Folders{home + "/.config/airlift-transfer", home + "/.local/state/airlift-transfer", home}, ssh);
+}
+
+// The first half of the kill-and-restart gate, in a process of its own:
+// the Backend sends from/big.bin into to/, says so, and carries on until
+// the test kills it.
+int sendUntilKilled(const QString &home) {
+    auto backend = headlessBackend(home);
+    backend->left()->open(home + "/from");
+    backend->right()->open(home + "/to");
+    if (!QTest::qWaitFor([&] { return backend->left()->model()->find("big.bin") >= 0 && backend->right()->path() == home + "/to"; },
+                         10000))
+        return 2;
+    backend->transfer(0, {"big.bin"});
+    std::puts("sending");
+    std::fflush(stdout);
+    return QCoreApplication::exec();
 }
 
 // QTest::keyClicks takes only widgets; a Quick window gets one key at a time.
@@ -1076,6 +1193,67 @@ private slots:
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
+    // T sends what is selected to the other pane: its row appears there and
+    // fills as it lands, the strip says what is moving, P opens the list
+    // where Space pauses and carries on, and a taken name is asked about.
+    void windowSendsWithTAndAsksAboutTakenNames() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        QDir(dir.path()).mkpath("Outbox");
+        QVERIFY(bigFile(dir.filePath("Outbox/disk.img"), qint64(1024) << 20, 21));
+        write(dir.filePath("Downloads/notes.md"), "old\n");
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left(), *right = w.backend->right();
+        TransferEngine *engine = w.backend->transfers();
+        left->open(dir.filePath("Outbox"));
+        right->open(dir.filePath("Downloads"));
+        QTRY_COMPARE(rowNames(*left->model()), QStringList{"disk.img"});
+        QTRY_COMPARE(rowNames(*right->model()), QStringList({"hero.mp4", "notes.md"}));
+
+        QTest::keyClick(window, Qt::Key_T);
+        QTRY_VERIFY(right->model()->find("disk.img") >= 0);
+        const auto arriving = [&](const QString &name) {
+            return right->model()->index(right->model()->find(name)).data(FileListModel::ArrivingRole).toBool();
+        };
+        QVERIFY(arriving("disk.img"));
+        QVERIFY(!QFile::exists(dir.filePath("Downloads/disk.img")));
+        auto *text = item(window->contentItem(), "transferText");
+        QTRY_COMPARE(text->property("text").toString(), QString("disk.img  →  Downloads"));
+        QTest::keyClick(window, Qt::Key_P);
+        auto *panel = item(window->contentItem(), "transferPanel");
+        QTRY_VERIFY(panel->isVisible());
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_COMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused));
+        QTRY_COMPARE(text->property("text").toString(), QString("1 transfer paused. Press P to carry on."));
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), 0, 30000);
+        QTRY_VERIFY(!panel->isVisible());
+        QTRY_VERIFY(!arriving("disk.img"));
+        QCOMPARE(sha256(dir.filePath("Downloads/disk.img")), sha256(dir.filePath("Outbox/disk.img")));
+        QTRY_COMPARE(text->property("text").toString(), QString("Sent disk.img to Downloads."));
+
+        left->open(dir.filePath("Code/site"));
+        QTRY_VERIFY(left->model()->find("notes.md") >= 0);
+        left->setCurrentIndex(left->model()->find("notes.md"));
+        QTest::keyClick(window, Qt::Key_T);
+        auto *conflict = w.popup("conflict");
+        QTRY_VERIFY(conflict->property("visible").toBool());
+        QCOMPARE(conflict->property("title").toString(), QString("notes.md is already in Downloads"));
+        QCOMPARE(conflict->findChild<QObject *>("oldSize")->property("text").toString(), QString("4 B"));
+        QCOMPARE(conflict->findChild<QObject *>("newSize")->property("text").toString(), QString("3 KB"));
+        conflict->findChild<QQuickItem *>("conflictKeepBoth")->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!conflict->property("visible").toBool());
+        QTRY_VERIFY(QFile::exists(dir.filePath("Downloads/notes (2).md")));
+        QFile old(dir.filePath("Downloads/notes.md"));
+        QVERIFY(old.open(QIODevice::ReadOnly));
+        QCOMPARE(old.readAll(), QByteArray("old\n"));
+        QTRY_VERIFY(right->model()->find("notes (2).md") >= 0);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
     // A second launch hands its arguments to the first and is done.
     void aSecondLaunchHandsOver() {
         QTemporaryDir dir;
@@ -1172,6 +1350,327 @@ private slots:
         QGuiApplication::setLayoutDirection(Qt::LeftToRight);
     }
 
+    // A file goes through a hidden partial, keeps its modified time, and
+    // leaves nothing behind.
+    void aFileIsSentThroughAPartial() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("to");
+        write(dir.filePath("report.pdf"), noise(3 << 20, 1));
+        const QDateTime then = QDateTime::fromString("2026-11-02T08:15:00Z", Qt::ISODate);
+        QFile source(dir.filePath("report.pdf"));
+        source.open(QIODevice::ReadWrite);
+        source.setFileTime(then, QFileDevice::FileModificationTime);
+        source.close();
+        LocalSend send;
+        send.plan.id = "t1";
+        send.plan.sourcePath = dir.filePath("report.pdf");
+        send.plan.destPath = dir.filePath("to/report.pdf");
+        const TransferOutcome out = send.run();
+        QCOMPARE(out.result, TransferOutcome::Done);
+        QCOMPARE(sha256(dir.filePath("to/report.pdf")), sha256(dir.filePath("report.pdf")));
+        QCOMPARE(QFileInfo(dir.filePath("to/report.pdf")).lastModified(), then);
+        QCOMPARE(QDir(dir.filePath("to")).entryList(QDir::Files | QDir::Hidden), QStringList({"report.pdf"}));
+        QCOMPARE(send.checkpoints.first(), 0);
+        QVERIFY(send.checkpoints.first() < send.checkpoints.last() || send.checkpoints.size() == 1);
+    }
+
+    // Stopped partway, a transfer carries on from what landed; a source
+    // that changed meanwhile starts again; a cancel leaves nothing.
+    void aStoppedTransferCarriesOnFromWhatLanded() {
+        QTemporaryDir dir;
+        write(dir.filePath("hero.mp4"), noise(160 << 20, 2));
+        LocalSend send;
+        send.plan.id = "t2";
+        send.plan.sourcePath = dir.filePath("hero.mp4");
+        send.plan.destPath = dir.filePath("copy.mp4");
+        TransferOutcome out = send.run(0, true);
+        QCOMPARE(out.result, TransferOutcome::Stopped);
+        QVERIFY(!out.partial.isEmpty());
+        QVERIFY(out.checkpoint > 0 && out.checkpoint < (160 << 20));
+        QVERIFY(QFile::exists(dir.filePath(out.partial)));
+        QVERIFY(!QFile::exists(dir.filePath("copy.mp4")));
+        const qint64 landed = out.checkpoint;
+        out = send.run();
+        QCOMPARE(out.result, TransferOutcome::Done);
+        QCOMPARE(out.resumedFrom, landed);
+        QCOMPARE(sha256(dir.filePath("copy.mp4")), sha256(dir.filePath("hero.mp4")));
+
+        // A changed source: the partial is used again from the start.
+        LocalSend again;
+        again.plan.id = "t3";
+        again.plan.sourcePath = dir.filePath("hero.mp4");
+        again.plan.destPath = dir.filePath("second.mp4");
+        out = again.run(0, true);
+        QCOMPARE(out.result, TransferOutcome::Stopped);
+        write(dir.filePath("hero.mp4"), noise(160 << 20, 3));
+        out = again.run();
+        QCOMPARE(out.result, TransferOutcome::Done);
+        QCOMPARE(out.resumedFrom, 0);
+        QCOMPARE(sha256(dir.filePath("second.mp4")), sha256(dir.filePath("hero.mp4")));
+
+        LocalSend cancelled;
+        cancelled.plan.id = "t4";
+        cancelled.plan.sourcePath = dir.filePath("hero.mp4");
+        cancelled.plan.destPath = dir.filePath("third.mp4");
+        out = cancelled.run(0, false);
+        QCOMPARE(out.result, TransferOutcome::Stopped);
+        QCOMPARE(out.error.kind, FsError::Cancelled);
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden), QStringList({"copy.mp4", "hero.mp4", "second.mp4"}));
+    }
+
+    // A name that is taken is asked about, and each answer does what it
+    // says; a cancelled Replace leaves the old file as it was.
+    void aTakenNameIsNeverWrittenOverUnasked() {
+        QTemporaryDir dir;
+        write(dir.filePath("notes.md"), "new\n");
+        QDir(dir.path()).mkpath("to");
+        write(dir.filePath("to/notes.md"), "old\n");
+        QFile::setPermissions(dir.filePath("to/notes.md"), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        QFile old(dir.filePath("to/notes.md"));
+        old.open(QIODevice::ReadWrite);
+        old.setFileTime(QDateTime::currentDateTime().addDays(-1), QFileDevice::FileModificationTime);
+        old.close();
+        LocalSend send;
+        send.plan.id = "t5";
+        send.plan.sourcePath = dir.filePath("notes.md");
+        send.plan.destPath = dir.filePath("to/notes.md");
+        TransferOutcome out = send.run();
+        QCOMPARE(out.result, TransferOutcome::Conflict);
+        QCOMPARE(out.existing.size, 4);
+        QCOMPARE(out.source.size, 4);
+
+        send.plan.conflict = ConflictChoice::Skip;
+        QCOMPARE(send.run().result, TransferOutcome::Skipped);
+        send.plan.conflict = ConflictChoice::KeepBoth;
+        out = send.run();
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
+        QCOMPARE(out.finalPath, dir.filePath("to/notes (2).md"));
+        send.plan.conflict = ConflictChoice::NewerOnly;
+        out = send.run();
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
+        QFile replaced(dir.filePath("to/notes.md"));
+        QVERIFY(replaced.open(QIODevice::ReadOnly));
+        QCOMPARE(replaced.readAll(), QByteArray("new\n"));
+        // Replacing keeps the replaced file's permissions.
+        QCOMPARE(QFile::permissions(dir.filePath("to/notes.md")) & 0x7077, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        // The copy is now as new as the original, so Newer only skips it.
+        QCOMPARE(send.run().result, TransferOutcome::Skipped);
+
+        write(dir.filePath("big.iso"), noise(160 << 20, 4));
+        write(dir.filePath("to/big.iso"), "the old one\n");
+        LocalSend big;
+        big.plan.id = "t6";
+        big.plan.sourcePath = dir.filePath("big.iso");
+        big.plan.destPath = dir.filePath("to/big.iso");
+        big.plan.conflict = ConflictChoice::Replace;
+        out = big.run(0, false);
+        QCOMPARE(out.error.kind, FsError::Cancelled);
+        QFile kept(dir.filePath("to/big.iso"));
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), QByteArray("the old one\n"));
+        QCOMPARE(QDir(dir.filePath("to")).entryList(QDir::Files | QDir::Hidden), QStringList({"big.iso", "notes (2).md", "notes.md"}));
+    }
+
+    void copiesAreNumberedBeforeTheExtension() {
+        QCOMPARE(numberedName("notes.md", 2), QString("notes (2).md"));
+        QCOMPARE(numberedName("site.tar.gz", 3), QString("site (3).tar.gz"));
+        QCOMPARE(numberedName(".bashrc", 2), QString(".bashrc (2)"));
+        QCOMPARE(numberedName("Makefile", 2), QString("Makefile (2)"));
+        const QString partial = partialName(QString(300, QChar(0x5199)), "abc");
+        QVERIFY(partial.toUtf8().size() <= 255);
+        QVERIFY(partial.endsWith(".abc.airlift-part"));
+    }
+
+    // A folder goes over file by file; two taken names make one question,
+    // and Apply to all answers the other.
+    void theQueueAsksOnceForABatch() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("from/site/css");
+        QDir(dir.path()).mkpath("to/site");
+        write(dir.filePath("from/site/index.html"), "new index\n");
+        write(dir.filePath("from/site/about.html"), "new about\n");
+        write(dir.filePath("from/site/css/app.css"), "body {}\n");
+        write(dir.filePath("to/site/index.html"), "old index\n");
+        write(dir.filePath("to/site/about.html"), "old about\n");
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"));
+        int asked = 0;
+        QStringList finished;
+        connect(engine.get(), &TransferEngine::questionChanged, engine.get(), [&] { asked += !engine->question().isEmpty(); });
+        connect(engine.get(), &TransferEngine::batchFinished, engine.get(),
+                [&](const QString &text, bool failures) { finished << text + (failures ? " (failed)" : ""); });
+        QTRY_VERIFY(engine->idle());
+        engine->add("", dir.filePath("from"), {{"site", true}}, "", dir.filePath("to"));
+        // Both are asked about before the answer comes.
+        QTRY_COMPARE(engine->question().value("others").toInt(), 1);
+        QCOMPARE(engine->question().value("where").toString(), QString("site"));
+        QCOMPARE(engine->question().value("oldSize").toInt(), 10);
+        engine->answer(int(ConflictChoice::Skip), true);
+        QTRY_COMPARE(engine->rowCount(), 0);
+        QCOMPARE(asked, 1);
+        QCOMPARE(finished.size(), 1);
+        QVERIFY2(finished.first().startsWith("Sent "), qPrintable(finished.first()));
+        QFile index(dir.filePath("to/site/index.html")), about(dir.filePath("to/site/about.html"));
+        QVERIFY(index.open(QIODevice::ReadOnly) && about.open(QIODevice::ReadOnly));
+        QCOMPARE(index.readAll(), QByteArray("old index\n"));
+        QCOMPARE(about.readAll(), QByteArray("old about\n"));
+        QCOMPARE(sha256(dir.filePath("to/site/css/app.css")), sha256(dir.filePath("from/site/css/app.css")));
+    }
+
+    // Cancelling a Replace partway leaves the old file as it was and no
+    // partial behind; a pause keeps the partial, and carries on from it.
+    void aCancelledReplaceLeavesTheOldFile() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("to");
+        QVERIFY(bigFile(dir.filePath("big.iso"), qint64(768) << 20, 11));
+        write(dir.filePath("to/big.iso"), "the old one\n");
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"));
+        QTRY_VERIFY(engine->idle());
+        engine->add("", dir.path(), {{"big.iso", false, qint64(768) << 20, 0}}, "", dir.filePath("to"));
+        QTRY_VERIFY(!engine->question().isEmpty());
+        engine->answer(int(ConflictChoice::Replace), false);
+        const auto landed = [&] { return engine->data(engine->index(0), TransferEngine::DoneRole).toDouble(); };
+        QTRY_VERIFY(landed() > 0);
+        engine->cancel(0);
+        QTRY_COMPARE(engine->rowCount(), 0);
+        QFile kept(dir.filePath("to/big.iso"));
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), QByteArray("the old one\n"));
+        QCOMPARE(QDir(dir.filePath("to")).entryList(QDir::Files | QDir::Hidden), QStringList{"big.iso"});
+
+        QVERIFY(QFile::remove(dir.filePath("to/big.iso")));
+        engine->add("", dir.path(), {{"big.iso", false, qint64(768) << 20, 0}}, "", dir.filePath("to"));
+        QTRY_VERIFY(landed() > 0);
+        engine->pause(0);
+        QTRY_COMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused));
+        QCOMPARE(QDir(dir.filePath("to")).entryList({"*.airlift-part"}, QDir::Files | QDir::Hidden).size(), 1);
+        engine->resume(0);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), 0, 30000);
+        QCOMPARE(sha256(dir.filePath("to/big.iso")), sha256(dir.filePath("big.iso")));
+        QCOMPARE(QDir(dir.filePath("to")).entryList(QDir::Files | QDir::Hidden), QStringList{"big.iso"});
+    }
+
+    // A dropped connection is tried again on its own; a refusal isn't, and
+    // waits, saying why, until R once the cause is fixed.
+    void aFailureIsRetriedOnlyWhenThatCanHelp() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("to");
+        write(dir.filePath("notes.md"), "notes\n");
+        auto failures = std::make_shared<std::atomic<int>>(2);
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"),
+                                  [failures] { return std::make_unique<FlakyFileSystem>(failures); });
+        QTRY_VERIFY(engine->idle());
+        engine->add("", dir.path(), {{"notes.md", false, 6, 0}}, "", dir.filePath("to"));
+        QTRY_COMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::RetryWait));
+        // Full jitter: at most 2 s, then 4 s.
+        QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), 0, 10000);
+        QVERIFY(failures->load() < 0);
+        QCOMPARE(sha256(dir.filePath("to/notes.md")), sha256(dir.filePath("notes.md")));
+
+        QDir(dir.path()).mkpath("locked");
+        QFile::setPermissions(dir.filePath("locked"), QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+        QStringList finished;
+        connect(engine.get(), &TransferEngine::batchFinished, engine.get(),
+                [&](const QString &text, bool failures) { finished << text + (failures ? " (failed)" : ""); });
+        engine->add("", dir.path(), {{"notes.md", false, 6, 0}}, "", dir.filePath("locked"));
+        QTRY_COMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Failed));
+        QVERIFY(!engine->data(engine->index(0), TransferEngine::ErrorRole).toString().isEmpty());
+        QCOMPARE(finished.size(), 1);
+        QVERIFY2(finished.first().contains("arrive at locked") && finished.first().endsWith("(failed)"), qPrintable(finished.first()));
+        QVERIFY(!engine->active());
+        QFile::setPermissions(dir.filePath("locked"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        engine->retry(0);
+        QTRY_COMPARE(engine->rowCount(), 0);
+        QCOMPARE(sha256(dir.filePath("locked/notes.md")), sha256(dir.filePath("notes.md")));
+    }
+
+    // Quitting keeps the queue: started again, it carries on from what
+    // landed, and a paused row stays paused.
+    void quittingKeepsTheQueueForNextTime() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("to");
+        constexpr qint64 size = qint64(512) << 20;
+        QVERIFY(bigFile(dir.filePath("paused.iso"), size, 12));
+        QVERIFY(bigFile(dir.filePath("running.iso"), size, 14));
+        const QString journal = dir.filePath("state/journal.sqlite3");
+        auto engine = localEngine(journal);
+        const auto landed = [&](int row) { return qint64(engine->data(engine->index(row), TransferEngine::DoneRole).toDouble()); };
+        const auto state = [&](int row) { return engine->data(engine->index(row), TransferEngine::StateRole).toInt(); };
+        QTRY_VERIFY(engine->idle());
+        engine->add("", dir.path(), {{"paused.iso", false, size, 0}}, "", dir.filePath("to"));
+        QTRY_VERIFY(landed(0) > (64 << 20));
+        engine->pause(0);
+        QTRY_COMPARE(state(0), int(TransferEngine::Paused));
+        engine->add("", dir.path(), {{"running.iso", false, size, 0}}, "", dir.filePath("to"));
+        QTRY_VERIFY(landed(1) > (64 << 20));
+        engine->suspendAll();
+        engine.reset();
+        QCOMPARE(QDir(dir.filePath("to")).entryList({"*.airlift-part"}, QDir::Files | QDir::Hidden).size(), 2);
+        QCOMPARE(QFileInfo(journal).permissions() & 0x0077, QFileDevice::Permissions());
+
+        engine = localEngine(journal);
+        QList<qint64> resumedFrom;
+        QList<int> states;
+        connect(engine.get(), &TransferEngine::loaded, engine.get(), [&] {
+            for (int row = 0; row < engine->rowCount(); ++row) {
+                resumedFrom << landed(row);
+                states << state(row);
+            }
+        });
+        QTRY_COMPARE(resumedFrom.size(), 2);
+        QVERIFY(resumedFrom[0] > 0 && resumedFrom[1] > 0);
+        QCOMPARE(states[0], int(TransferEngine::Paused));
+        QCOMPARE(states[1], int(TransferEngine::Queued));
+        QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), 1, 30000);
+        QCOMPARE(sha256(dir.filePath("to/running.iso")), sha256(dir.filePath("running.iso")));
+        QVERIFY(!QFile::exists(dir.filePath("to/paused.iso")));
+        engine->resume(0);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), 0, 30000);
+        QCOMPARE(sha256(dir.filePath("to/paused.iso")), sha256(dir.filePath("paused.iso")));
+        QCOMPARE(QDir(dir.filePath("to")).entryList(QDir::Files | QDir::Hidden), QStringList({"paused.iso", "running.iso"}));
+    }
+
+    // The phase 3 gate: the app killed partway through carries on from
+    // what landed when it starts again, and the file arrives whole.
+    void aKilledTransferCarriesOnWhenStartedAgain() {
+        QTemporaryDir dir;
+        const QString home = dir.path();
+        QDir(home).mkpath("from");
+        QDir(home).mkpath("to");
+        QVERIFY(bigFile(home + "/from/big.bin", qint64(1536) << 20, 13));
+        const auto partial = [&] {
+            const QFileInfoList found = QDir(home + "/to").entryInfoList({"*.airlift-part"}, QDir::Files | QDir::Hidden);
+            return found.isEmpty() ? qint64(-1) : found.first().size();
+        };
+        QProcess child;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("AIRLIFT_SEND_UNTIL_KILLED", home);
+        env.insert("QT_QPA_PLATFORM", "offscreen");
+        child.setProcessEnvironment(env);
+        child.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        child.start(QCoreApplication::applicationFilePath(), {});
+        QVERIFY(child.waitForReadyRead(20000));
+        QCOMPARE(child.readAll().trimmed(), QByteArray("sending"));
+        QTRY_VERIFY_WITH_TIMEOUT(partial() >= (256 << 20), 30000);
+        child.kill();
+        QVERIFY(child.waitForFinished());
+        QCOMPARE(child.exitStatus(), QProcess::CrashExit);
+        QVERIFY2(!QFile::exists(home + "/to/big.bin"), "It arrived before it was killed: make the file bigger.");
+        const qint64 left = partial();
+
+        auto backend = headlessBackend(home);
+        TransferEngine *engine = backend->transfers();
+        qint64 resumedFrom = -1;
+        connect(engine, &TransferEngine::loaded, engine, [&] {
+            if (engine->rowCount() == 1)
+                resumedFrom = qint64(engine->data(engine->index(0), TransferEngine::DoneRole).toDouble());
+        });
+        QTRY_VERIFY(resumedFrom >= 0);
+        QVERIFY2(resumedFrom > 0 && resumedFrom <= left, qPrintable(QString("%1 of %2").arg(resumedFrom).arg(left)));
+        QTRY_VERIFY_WITH_TIMEOUT(engine->idle() && engine->rowCount() == 0, 60000);
+        QCOMPARE(sha256(home + "/to/big.bin"), sha256(home + "/from/big.bin"));
+        QCOMPARE(QDir(home + "/to").entryList(QDir::Files | QDir::Hidden), QStringList{"big.bin"});
+    }
+
     void englishCatalogListsEveryString() {
         // en.json is what translators work from: every text the sources
         // translate is in it, as itself or, when counted, as its English
@@ -1217,6 +1716,8 @@ private slots:
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setAttribute(Qt::AA_Use96Dpi, true);
+    if (qEnvironmentVariableIsSet("AIRLIFT_SEND_UNTIL_KILLED"))
+        return sendUntilKilled(qEnvironmentVariable("AIRLIFT_SEND_UNTIL_KILLED"));
     AirliftTests tests;
     QTEST_SET_MAIN_SOURCE_PATH
     return QTest::qExec(&tests, argc, argv);

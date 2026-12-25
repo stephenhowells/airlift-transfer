@@ -50,6 +50,7 @@ ApplicationWindow {
                                    || optionsMenu.visible || rowMenu.visible || placeMenu.visible || serverMenu.visible
                                    || nameDialog.visible || picker.visible || info.visible || details.visible
                                    || serverDialog.visible || signIn.visible || permissions.visible
+                                   || conflict.visible || transferStrip.open || transferMenu.visible
 
     // What a pane's file system can do (Capabilities in filesystem.h).
     readonly property int canChangePermissions: 2
@@ -192,6 +193,8 @@ ApplicationWindow {
 
     Shortcut { sequence: "?"; enabled: !win.typing || help.visible; onActivated: help.visible ? help.close() : help.open() }
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: win.close() }
+    Shortcut { sequence: "T"; enabled: !win.typing; onActivated: backend.transfer(win.side, win.focused.selection()) }
+    Shortcut { sequence: "P"; enabled: !win.typing; onActivated: transferStrip.show() }
     Shortcut { sequences: ["J", "Down"]; enabled: !win.typing; onActivated: win.focused.step(1) }
     Shortcut { sequences: ["K", "Up"]; enabled: !win.typing; onActivated: win.focused.step(-1) }
     Shortcut { sequences: ["Shift+J", "Shift+Down"]; enabled: !win.typing; onActivated: win.focused.extend(1) }
@@ -322,7 +325,7 @@ ApplicationWindow {
             id: sidebar
             objectName: "sidebar"
             anchors.top: parent.top
-            anchors.bottom: parent.bottom
+            anchors.bottom: transferStrip.top
             anchors.left: parent.left
             width: win.shown === 3 ? win.sidebarWidth : 0
             visible: width > 0
@@ -341,7 +344,7 @@ ApplicationWindow {
         Item {
             id: panesArea
             anchors.top: parent.top
-            anchors.bottom: parent.bottom
+            anchors.bottom: transferStrip.top
             anchors.left: sidebar.right
             anchors.right: parent.right
             readonly property real split: win.shown > 1 ? Math.round(panesArea.width * backend.divider) : 0
@@ -434,6 +437,18 @@ ApplicationWindow {
                     TapHandler { onDoubleTapped: backend.divider = 0.5 }
                 }
             }
+        }
+
+        TransferStrip {
+            id: transferStrip
+            objectName: "transferStrip"
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            z: 2
+            onMenuRequested: (row, at) => transferMenu.show(row, at)
+            onDetailsRequested: (message, detail) => win.showDetails(message, detail)
+            onClosed: win.contentItem.forceActiveFocus()
         }
 
         Toast {
@@ -553,6 +568,58 @@ ApplicationWindow {
         AirliftMenuItem { text: qsTr("Keyboard Shortcuts"); onTriggered: help.open() }
     }
 
+    // A transfer's actions by pointer, as the list's keys do them.
+    AirliftMenu {
+        id: transferMenu
+        objectName: "transferMenu"
+        property int row: -1
+        readonly property int phase: transferMenu.row >= 0 && transferStrip.list.currentItem ? transferStrip.list.currentItem.phase : -1
+        function show(row, at) {
+            transferMenu.row = row
+            win.popupAt(transferMenu, at)
+        }
+        onClosed: if (transferStrip.open) transferStrip.list.forceActiveFocus()
+        AirliftMenuItem {
+            text: transferMenu.phase === 3 || transferMenu.phase === 5 ? qsTr("Carry On") : qsTr("Pause")
+            onTriggered: transferMenu.phase === 3 || transferMenu.phase === 5 ? backend.transfers.resume(transferMenu.row)
+                                                                              : backend.transfers.pause(transferMenu.row)
+        }
+        AirliftMenuItem { text: qsTr("Try Again"); enabled: transferMenu.phase === 5; onTriggered: backend.transfers.retry(transferMenu.row) }
+        AirliftMenuItem {
+            text: qsTr("Show Details")
+            enabled: transferMenu.phase === 5
+            onTriggered: win.showDetails(transferStrip.list.currentItem.error, transferStrip.list.currentItem.errorDetail)
+        }
+        AirliftSeparator {}
+        AirliftMenuItem { text: qsTr("Move Up"); enabled: transferMenu.row > 0; onTriggered: backend.transfers.move(transferMenu.row, -1) }
+        AirliftMenuItem {
+            text: qsTr("Move Down")
+            enabled: transferMenu.row < backend.transfers.count - 1
+            onTriggered: backend.transfers.move(transferMenu.row, 1)
+        }
+        AirliftSeparator {}
+        AirliftMenuItem {
+            text: transferMenu.phase === 5 ? qsTr("Dismiss") : qsTr("Cancel")
+            onTriggered: backend.transfers.cancel(transferMenu.row)
+        }
+    }
+
+    // Quitting with transfers running asks first; they carry on next time.
+    property bool quitting: false
+    onClosing: (close) => {
+        if (win.quitting || !backend.transfers.active)
+            return
+        close.accepted = false
+        confirm.ask(qsTr("Quit while files are moving?"),
+                    qsTr("Transfers stop now and carry on from where they stopped next time you open Airlift."),
+                    qsTr("Quit"), () => { win.quitting = true; backend.quit() })
+    }
+    Connections {
+        target: backend.transfers
+        // One notification for a batch that finished while you were away.
+        function onBatchFinished(text, failures) { if (!win.active) backend.notifyDesktop(text) }
+    }
+
     // The menu for a row: what the keyboard's keys do, by pointer.
     AirliftMenu {
         id: rowMenu
@@ -642,6 +709,7 @@ ApplicationWindow {
         onSaved: (id, added) => { if (added) backend.openServer(win.side, id) }
     }
     SignInDialog { id: signIn; objectName: "signIn" }
+    ConflictDialog { id: conflict; objectName: "conflict"; bytes: (size) => transferStrip.bytes(size) }
     PermissionsDialog { id: permissions; objectName: "permissions" }
     DetailsDialog { id: details; objectName: "details" }
 }

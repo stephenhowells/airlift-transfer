@@ -11,6 +11,7 @@
 #include "filepicker.h"
 #include "pane.h"
 #include "serverlibrary.h"
+#include "transferengine.h"
 
 // The app's state and every action, exposed to QML as `backend`: the two
 // panes, the places and servers in the sidebar, the settings, and the file
@@ -36,6 +37,8 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList sidebarItems READ sidebarItems NOTIFY sidebarChanged)
     // Asks while a server signs in: host keys, passwords, codes.
     Q_PROPERTY(Prompter *prompter READ prompter CONSTANT)
+    // The transfer queue, its strip and its list.
+    Q_PROPERTY(TransferEngine *transfers READ transfers CONSTANT)
 
 public:
     // Where settings and state are kept, and the folder shown as "~"; the
@@ -67,6 +70,13 @@ public:
     QVariantList sidebarItems() const;
     Prompter *prompter() { return m_servers.prompter(); }
     ServerLibrary *serverLibrary() { return &m_servers; }
+    TransferEngine *transfers() { return m_transfers.get(); }
+    // Sends these items in a pane to the folder the other pane shows (T).
+    Q_INVOKABLE void transfer(int side, const QStringList &names);
+    // One desktop notification, for a batch that finished unwatched.
+    Q_INVOKABLE void notifyDesktop(const QString &text);
+    // Stops transfers, keeping them to carry on next time, and quits.
+    Q_INVOKABLE void quit();
 
     // Opens a file in the desktop's app for it; tests put a fake here.
     std::function<bool(const QUrl &)> opener;
@@ -178,6 +188,9 @@ private:
     QString m_sshConfig;
     Connection m_local;
     ServerLibrary m_servers;
+    // After the servers, so it goes first: its sessions use their prompter
+    // and keyring.
+    std::unique_ptr<TransferEngine> m_transfers;
     std::unique_ptr<FilePicker> m_picker;
     Pane *m_left = nullptr;
     Pane *m_right = nullptr;

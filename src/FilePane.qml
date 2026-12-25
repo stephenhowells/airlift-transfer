@@ -379,6 +379,9 @@ Item {
             required property bool folder
             required property string icon
             required property bool marked
+            required property bool arriving
+            required property real progress
+            required property bool arrived
 
             readonly property bool current: row.index === view.pane.currentIndex
             readonly property bool anyMarked: view.pane.model.markedCount > 0
@@ -402,6 +405,21 @@ Item {
                      : hover.hovered ? Qt.rgba(view.fg.r, view.fg.g, view.fg.b, 0.045)
                      : Qt.rgba(view.selection.r, view.selection.g, view.selection.b, 0)
                 Behavior on color { ColorAnimation { duration: 70 } }
+            }
+
+            // The signature moment: a row on its way fills from the leading
+            // edge as bytes land, then the fill fades once it is checked.
+            Rectangle {
+                objectName: "arrivalFill"
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                radius: theme.corner
+                width: (row.arrived ? 1 : Math.max(0, Math.min(1, row.progress))) * parent.width
+                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.14)
+                opacity: row.arriving ? 1 : 0
+                Behavior on width { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+                Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
             }
 
             LineIcon {
@@ -431,6 +449,9 @@ Item {
                 // In the middle, so the extension stays in view.
                 elide: Text.ElideMiddle
                 color: view.fg
+                // Reduced strength until it has landed and been checked.
+                opacity: row.arriving ? 0.5 : 1
+                Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
             }
 
             Label {

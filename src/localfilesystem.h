@@ -19,6 +19,8 @@ public:
     FsError restore(const QString &trashed, const QString &original, const CancelToken &token) override;
     FsError remove(const QStringList &paths, const CancelToken &token) override;
     FsError setPermissions(const QString &path, quint32 mode, const CancelToken &token) override;
+    FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream, const CancelToken &token) override;
+    FsError openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) override;
     FsError connect(const CancelToken &) override { return {}; }
     QString home() const override { return {}; }
     bool connected() const override { return true; }
@@ -26,6 +28,8 @@ public:
 
     // A name no folder can hold: empty, "." or "..", or with a slash or NUL.
     static FsError checkName(const QString &name);
+    // Why writing `path` failed, in the words for writing.
+    static FsError writeError(int error, const QString &path);
 
 private:
     // `op` is what was being done, which picks the words.

@@ -36,19 +36,24 @@ QString ServerLibrary::visitorFor(const Server &wanted) {
     return visitor.id;
 }
 
+Connection::Factory ServerLibrary::factory(const QString &id) const {
+    const Server *server = find(id);
+    if (!server)
+        return {};
+    const Server copy = *server;
+    const SshSettings settings = m_settings;
+    Prompter *prompter = const_cast<Prompter *>(&m_prompter);
+    SecretStore *secrets = m_secrets.get();
+    return [copy, settings, prompter, secrets] { return std::make_unique<SftpFileSystem>(copy, settings, prompter, secrets); };
+}
+
 Connection *ServerLibrary::connection(const QString &id) {
     if (auto found = m_connections.find(id); found != m_connections.end())
         return found->second.get();
-    const Server *server = find(id);
-    if (!server)
+    Connection::Factory make = factory(id);
+    if (!make)
         return nullptr;
-    const Server copy = *server;
-    const SshSettings settings = m_settings;
-    Prompter *prompter = &m_prompter;
-    SecretStore *secrets = m_secrets.get();
-    auto connection = std::make_unique<Connection>(
-        [copy, settings, prompter, secrets] { return std::make_unique<SftpFileSystem>(copy, settings, prompter, secrets); },
-        QStringLiteral("airlift-") + copy.id.left(8));
+    auto connection = std::make_unique<Connection>(std::move(make), QStringLiteral("airlift-") + id.left(8));
     QObject::connect(connection.get(), &Connection::stateChanged, this, &ServerLibrary::connectionsChanged);
     Connection *made = connection.get();
     m_connections.emplace(id, std::move(connection));

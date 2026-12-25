@@ -205,6 +205,24 @@ large_text() {
     printf '[font]\nbase-size = 18\n' > "$1/.config/omarchy/shell.toml"
 }
 
+# Transfers: sparse files read at once but are written out in full, so a
+# copy is still going when the window is saved.
+videos() {
+    mkdir -p "$1/Videos"
+    truncate -s 6400M "$1/Videos/holiday-2026.mov"
+    truncate -s 3900M "$1/Videos/wedding-raw.mov"
+    truncate -s 2100M "$1/Videos/drone-flyover.mp4"
+    touch -d '2026-12-20 16:40' "$1/Videos/"*
+}
+conflict() {
+    head -c 2210 /dev/zero > "$1/Documents/notes.md"
+    touch -d '2026-12-25 09:05' "$1/Documents/notes.md"
+}
+read_only() {
+    mkdir -p "$1/Documents/Shared"
+    chmod 555 "$1/Documents/Shared"
+}
+
 wanted=("$@")
 shot dark 1280x800 "J J"
 shot light 1280x800 "D J J"
@@ -229,3 +247,9 @@ shot delete-remote 1280x800 "J J Delete" "" "" with_servers
 shot servers-tile 640x460 "J" "" "" with_servers
 shot remote-info 1280x800 "J J J J I" "" "" with_servers
 shot permissions 1280x800 "J J J J I P" "" "" with_servers
+shot transfer 1280x800 "Ctrl+A T" Videos Downloads videos
+shot transfer-panel 1280x800 "Ctrl+A T P" Videos Downloads videos
+shot transfer-light 1280x800 "D Ctrl+A T" Videos Downloads videos
+shot transfer-tile 640x460 "Ctrl+A T" Videos Downloads videos
+shot conflict 1280x800 "End T" Documents Downloads conflict
+shot transfer-failed 1280x800 "J J T P" Downloads Documents/Shared read_only

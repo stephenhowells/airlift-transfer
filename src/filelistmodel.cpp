@@ -1,6 +1,7 @@
 #include "filelistmodel.h"
 
 #include <QCollator>
+#include <QDateTime>
 #include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
 #include <numeric>
@@ -19,7 +20,8 @@ FileListModel::FileListModel(QObject *parent) : QAbstractListModel(parent) {
 QHash<int, QByteArray> FileListModel::roleNames() const {
     return {{NameRole, "name"},       {DisplayNameRole, "displayName"}, {SizeRole, "size"},
             {ModifiedRole, "modified"}, {FolderRole, "folder"},         {IconRole, "icon"},
-            {MarkedRole, "marked"}};
+            {MarkedRole, "marked"},   {ArrivingRole, "arriving"},       {ProgressRole, "progress"},
+            {ArrivedRole, "arrived"}};
 }
 
 QVariant FileListModel::data(const QModelIndex &index, int role) const {
@@ -37,6 +39,9 @@ QVariant FileListModel::data(const QModelIndex &index, int role) const {
              : entry.isFolder() ? QStringLiteral("folder")
                                 : QStringLiteral("file");
     case MarkedRole: return m_marked.contains(entry.name);
+    case ArrivingRole: return m_arrivals.contains(entry.name) && !m_arrivals.value(entry.name).done;
+    case ProgressRole: return m_arrivals.value(entry.name).progress;
+    case ArrivedRole: return m_arrivals.value(entry.name).done;
     }
     return {};
 }
@@ -187,12 +192,60 @@ void FileListModel::launch(FileEntries entries, bool sort, bool refresh) {
 }
 
 void FileListModel::setEntries(FileEntries entries, bool refresh) {
-    launch(std::move(entries), true, refresh && !m_all.isEmpty());
+    m_listing = entries;
+    m_listed = true;
+    launch(withArrivals(std::move(entries)), true, refresh && !m_all.isEmpty());
+}
+
+// The listing with each arrival in it: a new name is added, and the hidden
+// partial it is being written through is left out.
+FileEntries FileListModel::withArrivals(FileEntries entries) const {
+    if (m_arrivals.isEmpty())
+        return entries;
+    QSet<QString> missing(m_arrivals.keyBegin(), m_arrivals.keyEnd());
+    entries.removeIf([&](const FileEntry &entry) {
+        missing.remove(entry.name);
+        if (!entry.name.endsWith(QLatin1String(".airlift-part")))
+            return false;
+        for (auto it = m_arrivals.cbegin(); it != m_arrivals.cend(); ++it)
+            if (entry.name.startsWith(QLatin1Char('.') + it.key().left(32)))
+                return true;
+        return false;
+    });
+    for (const QString &name : std::as_const(missing)) {
+        const Arrival &arrival = m_arrivals[name];
+        FileEntry entry;
+        entry.name = name;
+        entry.size = arrival.size;
+        entry.type = arrival.folder ? FileEntry::Folder : FileEntry::File;
+        entry.modified = QDateTime::currentMSecsSinceEpoch();
+        entries << entry;
+    }
+    return entries;
+}
+
+void FileListModel::setArrivals(const QList<Arrival> &arrivals) {
+    QHash<QString, Arrival> next;
+    for (const Arrival &arrival : arrivals)
+        next.insert(arrival.name, arrival);
+    const QSet<QString> before(m_arrivals.keyBegin(), m_arrivals.keyEnd()), after(next.keyBegin(), next.keyEnd());
+    QSet<QString> touched = before;
+    touched.unite(after);
+    m_arrivals = next;
+    if (before != after && m_listed)
+        launch(withArrivals(m_listing), true, !m_all.isEmpty());
+    for (const QString &name : std::as_const(touched)) {
+        const int row = find(name);
+        if (row >= 0)
+            emit dataChanged(index(row), index(row), {ArrivingRole, ProgressRole, ArrivedRole});
+    }
 }
 
 void FileListModel::clear() {
     ++m_generation;
     m_pending.reset();
+    m_listing.clear();
+    m_listed = false;
     setBusy(false);
     beginResetModel();
     m_all.clear();

@@ -49,6 +49,8 @@ public:
     FsError restore(const QString &trashed, const QString &original, const CancelToken &token) override;
     FsError remove(const QStringList &paths, const CancelToken &token) override;
     FsError setPermissions(const QString &path, quint32 mode, const CancelToken &token) override;
+    FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream, const CancelToken &token) override;
+    FsError openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) override;
     FsError connect(const CancelToken &token) override;
     QString home() const override { return m_home; }
     bool connected() const override;
@@ -60,7 +62,9 @@ public:
     struct JumpContext;
 
 private:
-    enum class Op { List, Stat, MakeFolder, Rename, Remove, Permissions };
+    friend class SftpReadStream;
+    friend class SftpWriteStream;
+    enum class Op { List, Stat, MakeFolder, Rename, Remove, Permissions, Read, Write };
 
     FsError open(const CancelToken &token);
     FsError checkHostKey(const CancelToken &token);
@@ -92,10 +96,21 @@ private:
     SecretStore *m_secrets;
     ssh_session_struct *m_session = nullptr;
     sftp_session_struct *m_sftp = nullptr;
+    // A second SFTP channel on the same connection, opened for the first
+    // large download: libssh gives each channel a fixed 2 MiB window, which
+    // alone holds a download to about half of OpenSSH's speed on a distant
+    // server. Refused (a server's MaxSessions) means one channel until the
+    // next connection.
+    sftp_session_struct *m_sideSftp = nullptr;
+    bool m_sideRefused = false;
+    sftp_session_struct *sideChannel();
     // Read by interrupt() from any thread, under the lock.
     std::atomic<int> m_socket{-1};
     QMutex m_socketLock;
     QString m_home;
+    // Counts sessions, so a stream from one that has closed never touches
+    // its freed handles.
+    int m_generation = 0;
     Capabilities m_capabilities;
     std::unique_ptr<ssh_callbacks_struct> m_callbacks;
     JumpContext *m_jump = nullptr;

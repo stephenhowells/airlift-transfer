@@ -3,7 +3,9 @@
 #define WITH_SERVER 1
 #define SSH_SUPPRESS_DEPRECATED 1
 
+#include <QCryptographicHash>
 #include <QGuiApplication>
+#include <QProcess>
 #include <QSignalSpy>
 #include <QtTest>
 
@@ -15,6 +17,8 @@
 #include "prompter.h"
 #include "secretstore.h"
 #include "sftpfilesystem.h"
+#include "localfilesystem.h"
+#include "transfer.h"
 #include "fakesshserver.h"
 #include "sshd.h"
 
@@ -32,6 +36,33 @@ QStringList names(const FileEntries &entries) {
         result << entry.name;
     result.sort();
     return result;
+}
+
+QByteArray noise(qint64 size, quint32 seed) {
+    QByteArray bytes(size, Qt::Uninitialized);
+    quint32 x = seed * 2654435761u + 1;
+    for (qint64 i = 0; i < size; ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        bytes[i] = char(x);
+    }
+    return bytes;
+}
+
+QByteArray sha256(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(&file);
+    return hash.result().toHex();
+}
+
+void writeFile(const QString &path, const QByteArray &bytes) {
+    QFile file(path);
+    file.open(QIODevice::WriteOnly);
+    file.write(bytes);
 }
 
 } // namespace
@@ -123,7 +154,271 @@ class SftpTests : public QObject {
         return *home;
     }
 
+    // Sends one file between this computer and the server on the
+    // connection's thread. `up` sends local to remote. `stopAt` stops the
+    // token (suspending or cancelling) at the first checkpoint past it;
+    // `onCheckpoint` runs there too.
+    struct Send {
+        TransferPlan plan;
+        bool up = true;
+        qint64 stopAt = -1;
+        bool suspend = true;
+        std::function<void()> onCheckpoint;
+    };
+    TransferOutcome send(Connection &connection, Send &job, int timeoutMs = 60000) {
+        auto out = std::make_shared<TransferOutcome>();
+        auto plan = std::make_shared<TransferPlan>(job.plan);
+        const bool up = job.up, suspend = job.suspend;
+        const qint64 stopAt = job.stopAt;
+        const auto onCheckpoint = job.onCheckpoint;
+        call(
+            connection,
+            [=](FileSystem &remote, const CancelToken &token) {
+                LocalFileSystem local;
+                TransferProgress progress;
+                const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified) {
+                    plan->partial = partial;
+                    plan->checkpoint = landed;
+                    plan->size = size;
+                    plan->modified = modified;
+                    if (stopAt >= 0 && landed > stopAt) {
+                        if (onCheckpoint)
+                            onCheckpoint();
+                        suspend ? token.suspend() : token.cancel();
+                    }
+                };
+                *out = up ? runTransfer(local, remote, *plan, progress, sink, token)
+                          : runTransfer(remote, local, *plan, progress, sink, token);
+                return out->error;
+            },
+            timeoutMs);
+        job.plan = *plan;
+        return *out;
+    }
+
 private slots:
+    // Up and down through a partial, carrying on after a stop from what
+    // the server acknowledged, and a cancelled Replace that leaves the
+    // server's file as it was.
+    void sendsFilesBothWaysAndCarriesOn() {
+        Sshd sshd;
+        sshd.authorize(sshd.makeKey("id_ed25519"));
+        QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+        QVERIFY(sshd.start());
+        Asker asker;
+        MemorySecretStore secrets;
+        asker.accept();
+        auto connection = connect(server(sshd), sshd, asker, secrets);
+        const QString remote = sshd.path("site"), local = sshd.path("local");
+        QDir().mkpath(remote);
+        QDir().mkpath(local);
+        writeFile(local + "/hero.mp4", noise(160 << 20, 7));
+
+        Send up;
+        up.plan.id = "u1";
+        up.plan.sourcePath = local + "/hero.mp4";
+        up.plan.destPath = remote + "/hero.mp4";
+        up.stopAt = 0;
+        TransferOutcome out = send(*connection, up);
+        QCOMPARE(out.result, TransferOutcome::Stopped);
+        QVERIFY(out.checkpoint > 0 && out.checkpoint < (160 << 20));
+        QVERIFY(QFile::exists(remote + "/" + out.partial));
+        QVERIFY(!QFile::exists(remote + "/hero.mp4"));
+        const qint64 landed = out.checkpoint;
+        up.stopAt = -1;
+        out = send(*connection, up);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
+        QCOMPARE(out.resumedFrom, landed);
+        QCOMPARE(sha256(remote + "/hero.mp4"), sha256(local + "/hero.mp4"));
+        QCOMPARE(QFileInfo(remote + "/hero.mp4").lastModified().toSecsSinceEpoch(),
+                 QFileInfo(local + "/hero.mp4").lastModified().toSecsSinceEpoch());
+        QCOMPARE(QDir(remote).entryList(QDir::Files | QDir::Hidden), QStringList({"hero.mp4"}));
+
+        Send down;
+        down.up = false;
+        down.plan.id = "d1";
+        down.plan.sourcePath = remote + "/hero.mp4";
+        down.plan.destPath = local + "/back.mp4";
+        down.stopAt = 0;
+        out = send(*connection, down);
+        QCOMPARE(out.result, TransferOutcome::Stopped);
+        down.stopAt = -1;
+        out = send(*connection, down);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
+        QVERIFY(out.resumedFrom > 0);
+        QCOMPARE(sha256(local + "/back.mp4"), sha256(local + "/hero.mp4"));
+
+        writeFile(remote + "/old.mp4", "the old one\n");
+        Send replace;
+        replace.plan.id = "r1";
+        replace.plan.sourcePath = local + "/hero.mp4";
+        replace.plan.destPath = remote + "/old.mp4";
+        replace.plan.conflict = ConflictChoice::Replace;
+        replace.stopAt = 0;
+        replace.suspend = false;
+        out = send(*connection, replace);
+        QCOMPARE(out.error.kind, FsError::Cancelled);
+        QFile kept(remote + "/old.mp4");
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), QByteArray("the old one\n"));
+        QCOMPARE(QDir(remote).entryList(QDir::Files | QDir::Hidden), QStringList({"hero.mp4", "old.mp4"}));
+
+        // Keep both beside a taken name on the server.
+        replace.plan.conflict = ConflictChoice::KeepBoth;
+        replace.stopAt = -1;
+        out = send(*connection, replace);
+        QCOMPARE(out.result, TransferOutcome::Done);
+        QCOMPARE(out.finalPath, remote + "/old (2).mp4");
+    }
+
+    // The connection drops partway through an upload: the failure says a
+    // retry can help, keeps what landed, and the next go carries on.
+    void aDroppedUploadCarriesOnWhereItLanded() {
+        Sshd sshd;
+        sshd.authorize(sshd.makeKey("id_ed25519"));
+        QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+        QVERIFY(sshd.start());
+        Asker asker;
+        MemorySecretStore secrets;
+        asker.accept();
+        auto connection = connect(server(sshd), sshd, asker, secrets);
+        const QString remote = sshd.path("site"), local = sshd.path("local");
+        QDir().mkpath(remote);
+        QDir().mkpath(local);
+        writeFile(local + "/backup.tar", noise(160 << 20, 9));
+
+        Send up;
+        up.plan.id = "x1";
+        up.plan.sourcePath = local + "/backup.tar";
+        up.plan.destPath = remote + "/backup.tar";
+        Sshd *server = &sshd;
+        bool dropped = false;
+        up.stopAt = 0;
+        up.suspend = true;
+        // Dropped at the first checkpoint, before the stop takes effect.
+        up.onCheckpoint = [server, &dropped] {
+            if (!dropped)
+                server->killSessions();
+            dropped = true;
+        };
+        TransferOutcome out = send(*connection, up);
+        QVERIFY(dropped);
+        QVERIFY(!out.partial.isEmpty());
+        QVERIFY(out.checkpoint > 0);
+        up.stopAt = -1;
+        up.onCheckpoint = {};
+        out = send(*connection, up);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
+        QVERIFY(out.resumedFrom > 0);
+        QCOMPARE(sha256(remote + "/backup.tar"), sha256(local + "/backup.tar"));
+    }
+
+    // A large download reads over a second channel; a server that allows
+    // one channel per connection still gets the whole file, over one.
+    void aServerWithOneChannelStillSendsLargeFiles() {
+        for (const QString &extra : {QString(), QString("MaxSessions 1\n")}) {
+            Sshd sshd;
+            sshd.authorize(sshd.makeKey("id_ed25519"));
+            QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+            QVERIFY(sshd.start("host_ed25519", extra));
+            Asker asker;
+            MemorySecretStore secrets;
+            asker.accept();
+            auto connection = connect(server(sshd), sshd, asker, secrets);
+            const QString remote = sshd.path("site"), local = sshd.path("local");
+            QDir().mkpath(remote);
+            QDir().mkpath(local);
+            // Not a whole number of reads, so the last answer is short.
+            writeFile(remote + "/archive.tar", noise((48 << 20) + 12345, 9));
+            Send down;
+            down.up = false;
+            down.plan.id = "d9";
+            down.plan.sourcePath = remote + "/archive.tar";
+            down.plan.destPath = local + "/archive.tar";
+            const TransferOutcome out = send(*connection, down);
+            QVERIFY2(out.result == TransferOutcome::Done, qPrintable(extra + out.error.message + " / " + out.error.detail));
+            QCOMPARE(sha256(local + "/archive.tar"), sha256(remote + "/archive.tar"));
+        }
+    }
+
+    // Brief, phase 3: at least 80% of OpenSSH's sftp on the same link,
+    // both with the cipher Airlift prefers. Slow, so only with
+    // AIRLIFT_BENCH=1 (AIRLIFT_BENCH_MB sets the size, 512 by default).
+    void sendsAsFastAsOpenSsh() {
+        if (!qEnvironmentVariableIsSet("AIRLIFT_BENCH"))
+            QSKIP("Set AIRLIFT_BENCH=1 to measure throughput.");
+        Sshd sshd;
+        sshd.authorize(sshd.makeKey("id_ed25519"));
+        QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+        QVERIFY(sshd.start());
+        // AIRLIFT_BENCH_DELAY_MS puts a round trip between both clients and
+        // the server, as a distant one has.
+        Server target = server(sshd);
+        QProcess proxy;
+        if (qEnvironmentVariableIsSet("AIRLIFT_BENCH_DELAY_MS")) {
+            proxy.start("python3", {"-I", QFINDTESTDATA("delay_proxy.py"), QString::number(sshd.port()),
+                                    qEnvironmentVariable("AIRLIFT_BENCH_DELAY_MS")});
+            QVERIFY(proxy.waitForReadyRead(5000));
+            target.port = proxy.readLine().trimmed().toInt();
+            QVERIFY(target.port > 0);
+        }
+        Asker asker;
+        MemorySecretStore secrets;
+        asker.accept();
+        auto connection = connect(target, sshd, asker, secrets);
+        const QString remote = sshd.path("site"), local = sshd.path("local");
+        QDir().mkpath(remote);
+        QDir().mkpath(local);
+        const qint64 size = qint64(qEnvironmentVariableIntValue("AIRLIFT_BENCH_MB") ?: 512) << 20;
+        writeFile(local + "/big.bin", noise(size, 11));
+        connectTo(*connection);
+
+        const auto openssh = [&](const QString &command) {
+            QFile batch(sshd.path("batch"));
+            batch.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            batch.write(command.toUtf8());
+            batch.close();
+            QElapsedTimer timer;
+            timer.start();
+            const int rc = QProcess::execute("sftp", {"-q", "-b", sshd.path("batch"), "-P", QString::number(target.port),
+                                                      "-i", sshd.path("id_ed25519"), "-c", "aes128-gcm@openssh.com", "-o", "StrictHostKeyChecking=no",
+                                                      "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes",
+                                                      Sshd::user() + "@127.0.0.1"});
+            return rc == 0 ? timer.elapsed() : -1;
+        };
+        const auto ours = [&](bool up, const QString &from, const QString &to) {
+            Send job;
+            job.up = up;
+            job.plan.id = QString::number(QDateTime::currentMSecsSinceEpoch());
+            job.plan.sourcePath = from;
+            job.plan.destPath = to;
+            QElapsedTimer timer;
+            timer.start();
+            const TransferOutcome out = send(*connection, job, 600000);
+            return out.result == TransferOutcome::Done ? timer.elapsed() : -1;
+        };
+        const double mb = double(size) / (1 << 20);
+        // Best of three each, alternating, so a busy moment counts against neither.
+        qint64 sshUp = LLONG_MAX, ourUp = LLONG_MAX, sshDown = LLONG_MAX, ourDown = LLONG_MAX;
+        for (int i = 0; i < 3; ++i) {
+            QFile::remove(remote + "/ssh.bin");
+            QFile::remove(remote + "/ours.bin");
+            QFile::remove(local + "/ssh-back.bin");
+            QFile::remove(local + "/ours-back.bin");
+            sshUp = std::min(sshUp, openssh(QStringLiteral("put %1/big.bin %2/ssh.bin\n").arg(local, remote)));
+            ourUp = std::min(ourUp, ours(true, local + "/big.bin", remote + "/ours.bin"));
+            sshDown = std::min(sshDown, openssh(QStringLiteral("get %1/ssh.bin %2/ssh-back.bin\n").arg(remote, local)));
+            ourDown = std::min(ourDown, ours(false, remote + "/ours.bin", local + "/ours-back.bin"));
+        }
+        QVERIFY(sshUp > 0 && ourUp > 0 && sshDown > 0 && ourDown > 0);
+        qInfo("upload:   OpenSSH %.0f MB/s, Airlift %.0f MB/s (%.0f%%)", mb * 1000 / sshUp, mb * 1000 / ourUp, 100.0 * sshUp / ourUp);
+        qInfo("download: OpenSSH %.0f MB/s, Airlift %.0f MB/s (%.0f%%)", mb * 1000 / sshDown, mb * 1000 / ourDown,
+              100.0 * sshDown / ourDown);
+        QCOMPARE(sha256(local + "/ours-back.bin"), sha256(local + "/big.bin"));
+        QVERIFY(double(sshUp) / ourUp >= 0.8);
+        QVERIFY(double(sshDown) / ourDown >= 0.8);
+    }
+
     void initTestCase() {
         // Never the agent of whoever runs the tests.
         qunsetenv("SSH_AUTH_SOCK");

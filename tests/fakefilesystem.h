@@ -62,6 +62,8 @@ public:
     FsError restore(const QString &, const QString &, const CancelToken &) override { return unsupported(); }
     FsError remove(const QStringList &, const CancelToken &) override { return unsupported(); }
     FsError setPermissions(const QString &, quint32, const CancelToken &) override { return unsupported(); }
+    FsError openRead(const QString &, qint64, std::unique_ptr<ReadStream> &, const CancelToken &) override { return unsupported(); }
+    FsError openWrite(const WriteOptions &, std::unique_ptr<WriteStream> &, const CancelToken &) override { return unsupported(); }
     FsError connect(const CancelToken &) override { return {}; }
     QString home() const override { return {}; }
     bool connected() const override { return true; }
