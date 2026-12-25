@@ -1293,7 +1293,7 @@ private slots:
         QTRY_VERIFY(QFile::exists(here + "/www/index.html") && QFile::exists(here + "/www/app.css"));
         auto *strip = item(window->contentItem(), "transferText");
         QTRY_VERIFY2(strip->property("text").toString().startsWith("Sent 2 items to "), qPrintable(strip->property("text").toString()));
-        QCOMPARE(strip->property("text").toString().count("Checked by size only: the server has no checksum to compare."), 1);
+        QCOMPARE(strip->property("text").toString().count("Checked by size only, not by checksum."), 1);
 
         // Plain FTP, when chosen: the form warns, and the pane says so.
         FakeFtp plain({{"root", site.filePath("root")}, {"home", "/home/ana"}, {"users", QJsonArray{users}}, {"tls", "none"}},

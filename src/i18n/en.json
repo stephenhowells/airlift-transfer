@@ -180,7 +180,7 @@
   "Cancel": "Cancel",
   "Carry On": "Carry On",
   "Change": "Change",
-  "Checked by size only: the server has no checksum to compare.": "Checked by size only: the server has no checksum to compare.",
+  "Checked by size only, not by checksum.": "Checked by size only, not by checksum.",
   "Choose": "Choose",
   "Choose a Key File": "Choose a Key File",
   "Choose a name for it.": "Choose a name for it.",

@@ -380,6 +380,7 @@ shot new-s3 1280x800 "N Shift+Tab Shift+Tab Space" "" "" with_buckets
 shot new-r2 1280x800 "N Shift+Tab Space" "" "" with_buckets
 shot link-lifetime 1280x800 "End C" "" "" with_buckets
 shot rename-folder 1280x800 "J J F2 Ctrl+A p i c t u r e s Return" "" "" with_buckets
+shot bucket-sent 1280x800 "End T" "" "" with_buckets
 shot ftp 1280x800 "J J" "" "" with_ftp
 shot ftp-plain 1280x800 "J J" "" "" ftp_plain
 shot ftp-refused 1280x800 "" "" "" ftp_refused

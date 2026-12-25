@@ -115,7 +115,8 @@ SftpFileSystem::SftpFileSystem(Server server, SshSettings settings, Prompter *pr
     : m_server(std::move(server)), m_settings(std::move(settings)), m_prompter(prompter), m_secrets(secrets) {
     // What SFTP can do before it has connected; refined after.
     m_capabilities.flags = Capabilities::Permissions | Capabilities::Symlinks | Capabilities::SetModifiedTime
-                         | Capabilities::RealFolders | Capabilities::CheapFolderRename | Capabilities::SizeOnly;
+                         | Capabilities::RealFolders | Capabilities::CheapFolderRename
+                         | Capabilities::SizeOnlyReads | Capabilities::SizeOnlyWrites;
 }
 
 SftpFileSystem::~SftpFileSystem() {

@@ -397,8 +397,11 @@ private slots:
         down.plan.id = "t2";
         down.plan.sourcePath = "/media/big.bin";
         down.plan.destPath = m_dir.filePath("back.bin");
-        QCOMPARE(send(*fs, local, down).result, TransferOutcome::Done);
+        const TransferOutcome back = send(*fs, local, down);
+        QCOMPARE(back.result, TransferOutcome::Done);
         QCOMPARE(sha256(readFile(m_dir.filePath("back.bin"))), sha256(bytes));
+        // A download's bytes aren't hashed, only counted, and the details say so.
+        QVERIFY2(back.notes.join(" ").contains("Checked by size only"), qPrintable(back.notes.join(" ")));
     }
 
     // Suspended partway, an upload carries on with the parts already

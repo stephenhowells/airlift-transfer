@@ -129,7 +129,8 @@ S3FileSystem::~S3FileSystem() = default;
 Capabilities S3FileSystem::capabilities() const {
     Capabilities capabilities;
     capabilities.flags = Capabilities::ResumeDownload | Capabilities::ResumeUpload | Capabilities::ServerSideCopy
-                       | Capabilities::PresignedLink | Capabilities::AtomicWrite;
+                       | Capabilities::PresignedLink | Capabilities::AtomicWrite
+                       | Capabilities::SizeOnlyReads;
     if (!m_server.publicUrl.isEmpty())
         capabilities.flags |= Capabilities::PublicLink;
     return capabilities;

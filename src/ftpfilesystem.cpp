@@ -130,8 +130,8 @@ FtpFileSystem::FtpFileSystem(Server server, Prompter *prompter, SecretStore *sec
     // Keep signed-in connections between requests: by default the cache
     // holds four per handle added, and between requests none is.
     curl_multi_setopt(m_multi, CURLMOPT_MAXCONNECTS, 4L);
-    m_capabilities.flags =
-        Capabilities::RealFolders | Capabilities::CheapFolderRename | Capabilities::Permissions | Capabilities::SizeOnly;
+    m_capabilities.flags = Capabilities::RealFolders | Capabilities::CheapFolderRename | Capabilities::Permissions
+                         | Capabilities::SizeOnlyReads | Capabilities::SizeOnlyWrites;
 }
 
 FtpFileSystem::~FtpFileSystem() {
@@ -590,7 +590,8 @@ FsError FtpFileSystem::connect(const CancelToken &token) {
         m_mfmt = features.contains(QLatin1String("MFMT"));
         m_rest = features.contains(QLatin1String("REST"));
         m_windows = windows;
-        m_capabilities.flags = Capabilities::RealFolders | Capabilities::CheapFolderRename | Capabilities::SizeOnly;
+        m_capabilities.flags = Capabilities::RealFolders | Capabilities::CheapFolderRename | Capabilities::SizeOnlyReads
+                             | Capabilities::SizeOnlyWrites;
         if (!windows)
             m_capabilities.flags |= Capabilities::Permissions;
         if (m_mfmt)
