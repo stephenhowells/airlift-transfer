@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QCoreApplication>
+#include <QMutex>
 #include <functional>
 
 #include "filesystem.h"
@@ -106,6 +107,9 @@ private:
     Hooks m_hooks;
     SigV4::Credentials m_credentials;
     HttpClient m_http;
+    // Uploads' own clients, so interrupt() reaches them too.
+    QMutex m_clientsLock;
+    QList<HttpClient *> m_clients;
     QString m_home;
     bool m_connected = false;
     // Buckets this key may open though it can't list them.

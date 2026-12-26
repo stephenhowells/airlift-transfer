@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QCoreApplication>
 #include <QHash>
 #include <QObject>
 #include <QPointer>
@@ -39,16 +40,19 @@ public:
         m_live.insert(request.id, request.token);
         m_watchdog.start();
         QPointer<QObject> guard(context);
+        // The worker outlives this object when it is slow to stop, so it
+        // holds no `this`: it posts back through a QPointer.
         QMetaObject::invokeMethod(
             m_worker,
-            [this, request, work = std::move(work), done = std::move(done), guard]() mutable {
-                FileSystem &fileSystem = *m_worker->fileSystem;
+            [worker = m_worker, self = QPointer<Connection>(this), request, work = std::move(work),
+             done = std::move(done), guard]() mutable {
+                FileSystem &fileSystem = *worker->fileSystem;
                 Result result = work(fileSystem, request.token, request.id);
                 const State state{fileSystem.capabilities(), fileSystem.home(), fileSystem.connected()};
-                post([this, request, done = std::move(done), guard, result = std::move(result), state]() mutable {
-                    m_live.remove(request.id);
-                    m_stopped.remove(request.id);
-                    setState(state);
+                post(self, [request, done = std::move(done), guard, result = std::move(result), state](Connection &c) mutable {
+                    c.m_live.remove(request.id);
+                    c.m_stopped.remove(request.id);
+                    c.setState(state);
                     if (guard)
                         done(request.id, std::move(result));
                 });
@@ -78,6 +82,8 @@ signals:
 private:
     struct Worker : QObject {
         std::unique_ptr<FileSystem> fileSystem;
+        // For interrupt() from the window's thread.
+        std::atomic<FileSystem *> target{nullptr};
     };
     struct State {
         Capabilities capabilities;
@@ -88,9 +94,19 @@ private:
     void watch();
     // From the worker thread, onto this object's: safe, because the
     // destructor waits for the worker before this object goes.
-    void post(std::function<void()> call) { QMetaObject::invokeMethod(this, std::move(call), Qt::QueuedConnection); }
+    // Runs `call` on the window's thread, unless the connection is gone.
+    static void post(QPointer<Connection> self, std::function<void(Connection &)> call) {
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [self, call = std::move(call)] {
+                if (self)
+                    call(*self);
+            },
+            Qt::QueuedConnection);
+    }
 
-    QThread m_thread;
+    // Deleted when it finishes, which can be after this object.
+    QThread *m_thread = nullptr;
     Worker *m_worker = nullptr;
     QHash<RequestId, CancelToken> m_live;
     Capabilities m_capabilities;
@@ -99,5 +115,4 @@ private:
     // blocking call: its file system is interrupted (plan, rule 5).
     QTimer m_watchdog;
     QHash<RequestId, qint64> m_stopped;
-    std::atomic<FileSystem *> m_target{nullptr};
 };

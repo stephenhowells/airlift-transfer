@@ -1830,6 +1830,190 @@ private slots:
         QVERIFY2(arrived <= foundAtCancel, qPrintable(QString("%1 arrived, %2 found by the cancel").arg(arrived).arg(foundAtCancel)));
     }
 
+    // Closing a connection stuck in a call that won't be interrupted
+    // doesn't hang the window, and its file system is still freed, on its
+    // own thread, once the call returns.
+    void closingAStuckConnectionDoesntWaitForIt() {
+        static std::atomic<bool> entered, letGo, freed;
+        entered = letGo = freed = false;
+        struct Stuck : LocalFileSystem {
+            ~Stuck() override { freed = true; }
+            FsError list(const QString &, ListSink &, const CancelToken &) override {
+                entered = true;
+                while (!letGo)
+                    QThread::msleep(10);
+                return {};
+            }
+        };
+        QObject context;
+        auto *connection = new Connection([] { return std::make_unique<Stuck>(); }, "stuck");
+        connection->list(&context, "/", [](RequestId, const FileEntries &) {}, [](RequestId, const FsError &) {});
+        QTRY_VERIFY(entered);
+        QElapsedTimer closing;
+        closing.start();
+        delete connection;
+        QVERIFY2(closing.elapsed() < 4000, qPrintable(QString::number(closing.elapsed())));
+        QVERIFY(!freed);
+        letGo = true;
+        QTRY_VERIFY(freed);
+
+        // Not stuck, it is freed before the delete returns.
+        freed = false;
+        connection = new Connection([] { return std::make_unique<Stuck>(); }, "quick");
+        bool listed = false;
+        connection->list(&context, "/", [](RequestId, const FileEntries &) {}, [&](RequestId, const FsError &) { listed = true; });
+        QTRY_VERIFY(listed);
+        delete connection;
+        QVERIFY(freed);
+    }
+
+    // A folder of 30,000 files is queued, and cancelled, in a moment: no
+    // file found or cancelled looks through the whole queue.
+    void aBigFolderIsQueuedQuickly() {
+        QTemporaryDir dir;
+        constexpr int count = 30000;
+        QDir(dir.path()).mkpath("from/photos");
+        QDir(dir.path()).mkpath("to");
+        for (int i = 0; i < count; ++i) {
+            QFile file(dir.filePath(QString("from/photos/%1.jpg").arg(i)));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+        // Nothing is sent while it is queued, so only queueing is timed.
+        static std::atomic<bool> letGo;
+        letGo = false;
+        struct Held : LocalFileSystem {
+            FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
+                             const CancelToken &token) override {
+                while (!letGo && !token.stopped())
+                    QThread::msleep(10);
+                return LocalFileSystem::openRead(path, offset, stream, token);
+            }
+        };
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"), [] { return std::make_unique<Held>(); });
+        QTRY_VERIFY(engine->idle());
+        QElapsedTimer took;
+        took.start();
+        engine->add("", dir.filePath("from"), {{"photos", true}}, "", dir.filePath("to"));
+        QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), count + 1, 60000);
+        QVERIFY2(took.elapsed() < 6000, qPrintable(QString("%1 ms").arg(took.elapsed())));
+        took.restart();
+        engine->cancel(0);
+        QVERIFY2(took.elapsed() < 2000, qPrintable(QString("cancelled in %1 ms").arg(took.elapsed())));
+        letGo = true;
+        QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), 0, 30000);
+    }
+
+    // Idle sessions left open on two servers don't keep a transfer between
+    // those servers waiting while other work runs: they close to make room.
+    void idleSessionsMakeRoomForAServerToServerSend() {
+        QTemporaryDir dir;
+        for (const char *folder : {"local", "a", "b", "c"})
+            QDir(dir.path()).mkpath(folder);
+        write(dir.filePath("local/one.txt"), "one\n");
+        write(dir.filePath("local/two.txt"), "two\n");
+        write(dir.filePath("local/held.txt"), "held\n");
+        static std::atomic<bool> letGo;
+        letGo = false;
+        struct Held : LocalFileSystem {
+            FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
+                             const CancelToken &token) override {
+                while (path.contains("held") && !letGo && !token.stopped())
+                    QThread::msleep(10);
+                return LocalFileSystem::openRead(path, offset, stream, token);
+            }
+        };
+        TransferEngine::Ends ends;
+        ends.factory = [](const QString &) -> TransferSlot::Factory { return [] { return std::make_unique<Held>(); }; };
+        ends.label = [](const QString &id) { return id; };
+        // Each server takes one session at a time.
+        ends.limit = [](const QString &) { return 1; };
+        TransferEngine engine(ends, dir.filePath("state/journal.sqlite3"));
+        QTRY_VERIFY(engine.idle());
+        // Running until the end of the test, so sessions aren't closed for
+        // want of work.
+        engine.add("", dir.filePath("local"), {{"held.txt", false, 5, 0}}, "c", dir.filePath("c"));
+        engine.add("", dir.filePath("local"), {{"one.txt", false, 4, 0}}, "a", dir.filePath("a"));
+        engine.add("", dir.filePath("local"), {{"two.txt", false, 4, 0}}, "b", dir.filePath("b"));
+        QTRY_COMPARE(engine.rowCount(), 1);
+        // Both sessions are idle now, and each holds its server's one place.
+        engine.add("a", dir.filePath("a"), {{"one.txt", false, 4, 0}}, "b", dir.filePath("b"));
+        QTRY_COMPARE(engine.rowCount(), 1);
+        QVERIFY(QFile::exists(dir.filePath("b/one.txt")));
+        letGo = true;
+        QTRY_COMPARE(engine.rowCount(), 0);
+    }
+
+    // One file that can't be read doesn't hold up its folder: the folder
+    // lands, the batch says what didn't arrive, and only the failed file
+    // stays on the list.
+    void aFailedFileLetsItsFolderFinish() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("from/site");
+        QDir(dir.path()).mkpath("to");
+        write(dir.filePath("from/site/a.txt"), "a\n");
+        write(dir.filePath("from/site/b.txt"), "b\n");
+        write(dir.filePath("from/site/locked.txt"), "no\n");
+        QVERIFY(QFile::setPermissions(dir.filePath("from/site/locked.txt"), QFileDevice::Permissions()));
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"));
+        QStringList finished;
+        connect(engine.get(), &TransferEngine::batchFinished, engine.get(), [&](const QString &text, bool failures) {
+            QVERIFY(failures);
+            finished << text;
+        });
+        QTRY_VERIFY(engine->idle());
+        engine->add("", dir.filePath("from"), {{"site", true}}, "", dir.filePath("to"));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY2(finished[0].startsWith("1 item") && finished[0].contains("didn't arrive"), qPrintable(finished[0]));
+        QCOMPARE(engine->rowCount(), 1);
+        QCOMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Failed));
+        QVERIFY(!engine->active());
+        QVERIFY(QFile::exists(dir.filePath("to/site/a.txt")) && QFile::exists(dir.filePath("to/site/b.txt")));
+        engine->dismiss(0);
+        QCOMPARE(engine->rowCount(), 0);
+        QTest::qWait(200);
+        QCOMPARE(finished.size(), 1);
+    }
+
+    // Cancelling a paused transfer while every slot is busy still removes
+    // its partial, once a slot is free.
+    void aCancelWhileEverySlotIsBusyStillRemovesThePartial() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("to");
+        constexpr qint64 size = qint64(512) << 20;
+        QVERIFY(bigFile(dir.filePath("paused.iso"), size, 16));
+        for (int i = 0; i < 6; ++i)
+            write(dir.filePath(QString("held%1.txt").arg(i)), "held\n");
+        // The held files wait to be read until the test lets them go.
+        static std::atomic<bool> letGo;
+        letGo = false;
+        struct Held : LocalFileSystem {
+            FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
+                             const CancelToken &token) override {
+                while (path.contains("held") && !letGo && !token.stopped())
+                    QThread::msleep(10);
+                return LocalFileSystem::openRead(path, offset, stream, token);
+            }
+        };
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"), [] { return std::make_unique<Held>(); });
+        QTRY_VERIFY(engine->idle());
+        engine->add("", dir.path(), {{"paused.iso", false, size, 0}}, "", dir.filePath("to"));
+        QTRY_VERIFY(engine->data(engine->index(0), TransferEngine::DoneRole).toDouble() > (64 << 20));
+        engine->pause(0);
+        QTRY_COMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused));
+        const auto partials = [&] { return QDir(dir.filePath("to")).entryList({"*.airlift-part"}, QDir::Files | QDir::Hidden); };
+        QCOMPARE(partials().size(), 1);
+        QList<TransferEngine::Item> held;
+        for (int i = 0; i < 6; ++i)
+            held.append({QString("held%1.txt").arg(i), false, 5, 0});
+        engine->add("", dir.path(), held, "", dir.filePath("to"));
+        QTRY_COMPARE(engine->summary().value("running").toInt(), 4);
+        engine->cancel(0);
+        QTest::qWait(300);
+        letGo = true;
+        QTRY_COMPARE(engine->rowCount(), 0);
+        QTRY_COMPARE(partials(), QStringList());
+    }
+
     // Cancelling a Replace partway leaves the old file as it was and no
     // partial behind; a pause keeps the partial, and carries on from it.
     void aCancelledReplaceLeavesTheOldFile() {

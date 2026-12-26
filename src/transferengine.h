@@ -3,6 +3,7 @@
 #include <QAbstractListModel>
 #include <QElapsedTimer>
 #include <QPointer>
+#include <QSet>
 #include <QTimer>
 #include <memory>
 
@@ -135,7 +136,8 @@ private:
     void scanned(Job *job, const FsError &error, const ScanSkips &skipped);
     void found(Job *job, const QList<FoundFile> &files);
     void setState(Job *job, State state);
-    void remove(Job *job);
+    void remove(const QSet<const Job *> &jobs);
+    // Queues the removal of a cancelled transfer's partial (or S3 upload).
     void discardPartial(const Job *job);
     void ask();
     void tick();
@@ -148,6 +150,11 @@ private:
     std::vector<std::unique_ptr<Job>> m_jobs;
     QHash<QString, Batch> m_batches;
     std::vector<std::unique_ptr<TransferSlot>> m_slots;
+    struct Discard {
+        QString dest;
+        WriteOptions options;
+    };
+    std::vector<Discard> m_discards;
     // Each server's limit, lowered when it refused another session.
     QHash<QString, int> m_limits;
     QPointer<QObject> m_guard;

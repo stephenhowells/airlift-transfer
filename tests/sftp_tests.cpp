@@ -276,8 +276,6 @@ private slots:
         QCOMPARE(out.finalPath, remote + "/old (2).mp4");
     }
 
-    // The connection drops partway through an upload: the failure says a
-    // retry can help, keeps what landed, and the next go carries on.
     // A refused connection fails the transfer, to be tried again; it never
     // cancels it, which would drop it from the queue and the journal.
     void aRefusedConnectionFailsTheTransferInsteadOfCancellingIt() {
@@ -302,6 +300,8 @@ private slots:
         QVERIFY2(out.error.kind != FsError::Cancelled && out.error.retryable, qPrintable(out.error.message));
     }
 
+    // The connection drops partway through an upload: the failure says a
+    // retry can help, keeps what landed, and the next go carries on.
     void aDroppedUploadCarriesOnWhereItLanded() {
         Sshd sshd;
         sshd.authorize(sshd.makeKey("id_ed25519"));
@@ -340,6 +340,75 @@ private slots:
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
         QVERIFY(out.resumedFrom > 0);
         QCOMPARE(sha256(remote + "/backup.tar"), sha256(local + "/backup.tar"));
+    }
+
+    // An earlier try that made its partial but lost the answer (the
+    // connection dropped) leaves it behind; the next try starts it over
+    // instead of failing because it exists.
+    void aPartialLeftByALostAnswerIsStartedOver() {
+        Sshd sshd;
+        sshd.authorize(sshd.makeKey("id_ed25519"));
+        QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+        QVERIFY(sshd.start());
+        Asker asker;
+        MemorySecretStore secrets;
+        asker.accept();
+        auto connection = connect(server(sshd), sshd, asker, secrets);
+        const QString remote = sshd.path("site"), local = sshd.path("local");
+        QDir().mkpath(remote);
+        QDir().mkpath(local);
+        writeFile(local + "/notes.txt", "the new notes\n");
+        writeFile(remote + "/" + partialName("notes.txt", "p1"), "left from the lost try, and longer\n");
+        Send up;
+        up.plan.id = "p1";
+        up.plan.sourcePath = local + "/notes.txt";
+        up.plan.destPath = remote + "/notes.txt";
+        const TransferOutcome out = send(*connection, up);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
+        QCOMPARE(sha256(remote + "/notes.txt"), sha256(local + "/notes.txt"));
+        QCOMPARE(QDir(remote).entryList(QDir::Files | QDir::Hidden), QStringList({"notes.txt"}));
+    }
+
+    // The same for a download, whose reads in flight when the connection
+    // drops are freed, not leaked (LeakSanitizer catches that).
+    void aDroppedDownloadCarriesOnWhereItLanded() {
+        Sshd sshd;
+        sshd.authorize(sshd.makeKey("id_ed25519"));
+        QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+        QVERIFY(sshd.start());
+        Asker asker;
+        MemorySecretStore secrets;
+        asker.accept();
+        auto connection = connect(server(sshd), sshd, asker, secrets);
+        const QString remote = sshd.path("site"), local = sshd.path("local");
+        QDir().mkpath(remote);
+        QDir().mkpath(local);
+        writeFile(remote + "/backup.tar", noise(160 << 20, 10));
+
+        Send down;
+        down.up = false;
+        down.plan.id = "x2";
+        down.plan.sourcePath = remote + "/backup.tar";
+        down.plan.destPath = local + "/backup.tar";
+        Sshd *server = &sshd;
+        bool dropped = false;
+        down.stopAt = 0;
+        down.suspend = true;
+        down.onCheckpoint = [server, &dropped] {
+            if (!dropped)
+                server->killSessions();
+            dropped = true;
+        };
+        TransferOutcome out = send(*connection, down);
+        QVERIFY(dropped);
+        QVERIFY(!out.partial.isEmpty());
+        QVERIFY(out.checkpoint > 0);
+        down.stopAt = -1;
+        down.onCheckpoint = {};
+        out = send(*connection, down);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " / " + out.error.detail));
+        QVERIFY(out.resumedFrom > 0);
+        QCOMPARE(sha256(local + "/backup.tar"), sha256(remote + "/backup.tar"));
     }
 
     // A large download reads over a second channel; a server that allows

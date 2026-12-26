@@ -52,6 +52,9 @@ struct TransferEngine::Job {
     bool scanning = false;
     int found = 0;
     qint64 foundBytes = 0, landedBytes = 0;
+    // Carrying on after a quit: the files it found before, which the scan
+    // finds again and mustn't queue twice.
+    QSet<QString> foundBefore;
     double speed() const { return weight > 0 ? average / weight : 0; }
 };
 
@@ -189,13 +192,16 @@ void TransferEngine::restore(const QList<JournalRow> &rows, const QHash<QString,
         append(std::move(j));
     }
     // A scan's files that were found before the quit count towards it again.
+    QHash<QString, Job *> scans;
     for (const auto &j : m_jobs)
-        if (!j->parent.isEmpty())
-            for (const auto &scan : m_jobs)
-                if (scan->id == j->parent) {
-                    ++scan->found;
-                    scan->foundBytes += std::max<qint64>(0, j->size);
-                }
+        if (j->kind == 1)
+            scans.insert(j->id, j.get());
+    for (const auto &j : m_jobs)
+        if (Job *scan = j->parent.isEmpty() ? nullptr : scans.value(j->parent)) {
+            ++scan->found;
+            scan->foundBytes += std::max<qint64>(0, j->size);
+            scan->foundBefore.insert(j->sourcePath);
+        }
     m_nextPosition = int(m_jobs.size());
     m_loaded = true;
     emit summaryChanged();
@@ -275,6 +281,24 @@ QHash<QString, TransferSlot::Factory> TransferEngine::factories(const QStringLis
 void TransferEngine::schedule() {
     if (!m_loaded || m_quitting)
         return;
+    // Partials of cancelled transfers go first.
+    while (!m_discards.empty()) {
+        TransferSlot *slot = slotFor({m_discards.front().dest});
+        if (!slot)
+            break;
+        const Discard discard = m_discards.front();
+        m_discards.erase(m_discards.begin());
+        // Opened as if to carry on, then dropped: the stream removes it.
+        slot->run(
+            factories({discard.dest}),
+            [discard](const std::function<FileSystem *(const QString &)> &endpoint) {
+                if (FileSystem *fs = endpoint(discard.dest)) {
+                    std::unique_ptr<WriteStream> stream;
+                    fs->openWrite(discard.options, stream, CancelToken());
+                }
+            },
+            [this] { schedule(); });
+    }
     for (const auto &j : m_jobs) {
         if (j->state != Queued)
             continue;
@@ -282,8 +306,21 @@ void TransferEngine::schedule() {
         if (j->dest != j->source)
             ends << j->dest;
         TransferSlot *slot = slotFor(ends);
-        if (!slot)
-            continue;
+        if (!slot) {
+            // Idle sessions to these ends can hold their last places (one
+            // to each server of a server-to-server send): closed, they make
+            // room. Busy ones are waited for.
+            bool freed = false;
+            for (const auto &idle : m_slots)
+                if (!idle->busy() && std::any_of(ends.begin(), ends.end(), [&](const QString &end) {
+                        return !end.isEmpty() && idle->holds().contains(end);
+                    })) {
+                    idle->release();
+                    freed = true;
+                }
+            if (!freed || !(slot = slotFor(ends)))
+                continue;
+        }
         if (j->kind == 1)
             startScan(j.get(), slot);
         else
@@ -436,8 +473,7 @@ void TransferEngine::found(Job *scan, const QList<FoundFile> &files) {
     Batch &batch = m_batches[scan->batch];
     for (const FoundFile &file : files) {
         // Carrying on after a quit, a file found before is already queued.
-        if (std::any_of(m_jobs.begin(), m_jobs.end(),
-                        [&](const auto &j) { return j->parent == scan->id && j->sourcePath == file.sourcePath; }))
+        if (scan->foundBefore.remove(file.sourcePath))
             continue;
         auto j = std::make_unique<Job>();
         j->id = newId();
@@ -473,7 +509,7 @@ void TransferEngine::scanned(Job *scan, const FsError &error, const ScanSkips &s
     if (scan->token.state() == CancelToken::Cancelled) {
         // Cancelled while scanning: its files went with it, and it never landed.
         m_journal.remove({scan->id});
-        remove(scan);
+        remove({scan});
     } else if (scan->token.state() == CancelToken::Suspended) {
         scan->scanning = true;
         setState(scan, m_quitting ? Queued : Paused);
@@ -525,7 +561,7 @@ void TransferEngine::finished(Job *j, const TransferOutcome &out) {
                 if (scan->id == j->parent)
                     scan->landedBytes += std::max<qint64>(0, j->size);
             m_journal.remove({j->id});
-            remove(j);
+            remove({j});
             j = nullptr;
             break;
         }
@@ -536,7 +572,7 @@ void TransferEngine::finished(Job *j, const TransferOutcome &out) {
         case TransferOutcome::Stopped:
             if (j->token.state() == CancelToken::Cancelled) {
                 m_journal.remove({j->id});
-                remove(j);
+                remove({j});
                 j = nullptr;
             } else {
                 j->plan.partial = out.partial;
@@ -589,11 +625,14 @@ void TransferEngine::finished(Job *j, const TransferOutcome &out) {
         if (j)
             changed(j);
     }
-    // A folder is done once it is scanned and every file in it has gone.
+    // A folder is done once it is scanned and every file in it has gone or
+    // failed: a failed file stays on the list as a row of its own.
     for (size_t i = 0; i < m_jobs.size();) {
         Job *scan = m_jobs[i].get();
         const bool open = scan->kind == 1 && !scan->scanning && scan->state == Transferring
-                       && std::none_of(m_jobs.begin(), m_jobs.end(), [&](const auto &child) { return child->parent == scan->id; });
+                       && std::none_of(m_jobs.begin(), m_jobs.end(), [&](const auto &child) {
+                              return child->parent == scan->id && child->state != Failed;
+                          });
         if (!open) {
             ++i;
             continue;
@@ -602,7 +641,7 @@ void TransferEngine::finished(Job *j, const TransferOutcome &out) {
         m_landed << Landed{scan->dest, folder, Paths::name(scan->destPath), true, scan->foundBytes, now() + SettleMs};
         emit folderChanged(scan->dest, folder);
         batchId = scan->batch;
-        remove(scan);
+        remove({scan});
         emit arrivalsChanged();
     }
     if (!batchId.isEmpty())
@@ -618,17 +657,25 @@ void TransferEngine::finished(Job *j, const TransferOutcome &out) {
     }
 }
 
-void TransferEngine::remove(Job *j) {
-    const int row = rowOf(j);
-    if (row < 0)
-        return;
-    if (m_asking == j) {
+void TransferEngine::remove(const QSet<const Job *> &jobs) {
+    if (m_asking && jobs.contains(m_asking)) {
         m_asking = nullptr;
         emit questionChanged();
     }
-    beginRemoveRows({}, row, row);
-    m_jobs.erase(m_jobs.begin() + row);
-    endRemoveRows();
+    // Each run of neighbouring rows goes at once, from the end.
+    for (int last = int(m_jobs.size()) - 1; last >= 0;) {
+        if (!jobs.contains(m_jobs[size_t(last)].get())) {
+            --last;
+            continue;
+        }
+        int first = last;
+        while (first > 0 && jobs.contains(m_jobs[size_t(first - 1)].get()))
+            --first;
+        beginRemoveRows({}, first, last);
+        m_jobs.erase(m_jobs.begin() + first, m_jobs.begin() + last + 1);
+        endRemoveRows();
+        last = first - 1;
+    }
     emit countChanged();
     emit summaryChanged();
 }
@@ -717,21 +764,8 @@ void TransferEngine::answer(int choice, bool all) {
 void TransferEngine::discardPartial(const Job *j) {
     if (j->plan.partial.isEmpty() || j->kind != 0)
         return;
-    TransferSlot *slot = slotFor({j->dest});
-    if (!slot)
-        return;
-    const WriteOptions options{j->destPath, j->id, j->plan.partial, 0, 0, false, false};
-    const QString dest = j->dest;
-    // Opened as if to carry on, then dropped: the stream removes it.
-    slot->run(
-        factories({dest}),
-        [options, dest](const std::function<FileSystem *(const QString &)> &endpoint) {
-            if (FileSystem *fs = endpoint(dest)) {
-                std::unique_ptr<WriteStream> stream;
-                fs->openWrite(options, stream, CancelToken());
-            }
-        },
-        [this] { schedule(); });
+    // Waits for a free slot, like any transfer; schedule() runs it.
+    m_discards.push_back({j->dest, WriteOptions{j->destPath, j->id, j->plan.partial, 0, 0, false, false}});
 }
 
 void TransferEngine::pause(int row) {
@@ -767,21 +801,32 @@ void TransferEngine::cancel(int row) {
     Job *j = job(row);
     if (!j)
         return;
+    // Running, a job stops and finished() takes it off; waiting, it goes
+    // now, all in one pass, since a folder can hold 50,000 files.
+    QSet<const Job *> going;
+    QStringList ids;
+    const auto stop = [&](Job *k) {
+        if (m_batches.contains(k->batch))
+            ++m_batches[k->batch].cancelled;
+        if (k->slot) {
+            k->token.cancel();
+            return;
+        }
+        discardPartial(k);
+        going.insert(k);
+        ids << k->id;
+    };
     // A folder takes its files with it.
     if (j->kind == 1)
-        for (int i = int(m_jobs.size()) - 1; i >= 0; --i)
-            if (m_jobs[i]->parent == j->id)
-                cancel(i);
-    if (m_batches.contains(j->batch))
-        ++m_batches[j->batch].cancelled;
-    if (j->slot) {
-        j->token.cancel();
+        for (const auto &child : m_jobs)
+            if (child->parent == j->id)
+                stop(child.get());
+    stop(j);
+    if (going.isEmpty())
         return;
-    }
-    discardPartial(j);
-    m_journal.remove({j->id});
+    m_journal.remove(ids);
     const QString batch = j->batch;
-    remove(j);
+    remove(going);
     emit arrivalsChanged();
     finishBatch(batch);
     ask();

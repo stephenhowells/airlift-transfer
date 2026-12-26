@@ -1,5 +1,6 @@
 #include <QCryptographicHash>
 #include <QtTest>
+#include <future>
 
 #include "connection.h"
 #include "fakes3.h"
@@ -595,6 +596,65 @@ private slots:
         out = send(*elsewhere, local, job);
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " " + out.error.detail));
         QVERIFY2(out.notes.isEmpty(), qPrintable(out.notes.join(" ")));
+    }
+
+    // An upload whose server stops answering is broken off by interrupt(),
+    // as the stall watchdog does, not left waiting.
+    void interruptBreaksOffAStalledUpload() {
+        FakeS3 fake(config("aws"), script());
+        QVERIFY(fake.running());
+        writeFile(m_dir.filePath("big.bin"), noise(qint64(40) << 20, 5));
+        LocalFileSystem local;
+        auto fs = open(server(fake), Secret);
+        fake.fault({{"op", "PutObject"}, {"action", "slow"}, {"delay", 30.0}});
+        Send job = upload(m_dir.filePath("big.bin"), "/media/big.bin");
+        QElapsedTimer took;
+        took.start();
+        std::future<TransferOutcome> sent = std::async(std::launch::async, [&] { return send(local, *fs, job); });
+        QCOMPARE(sent.wait_for(std::chrono::milliseconds(1500)), std::future_status::timeout);
+        fs->interrupt();
+        QCOMPARE(sent.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        QVERIFY(took.elapsed() < 10000);
+        const TransferOutcome out = sent.get();
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QCOMPARE(out.error.kind, FsError::Network);
+    }
+
+    // Keep both, paused and then cancelled, aborts the upload under its new
+    // name: the server holds no unfinished upload afterwards.
+    void cancellingAKeepBothUploadAbortsIt() {
+        FakeS3 fake(config("aws"), script());
+        QVERIFY(fake.running());
+        const qint64 size = qint64(130) << 20;
+        writeFile(m_dir.filePath("big.bin"), noise(size, 4));
+        fake.put("media", "big.bin", "the old one\n");
+        const Server s = server(fake);
+        m_secrets.store(s.secretAccount(), "test", Secret);
+        MemorySecretStore *secrets = &m_secrets;
+        TransferEngine::Ends ends;
+        ends.factory = [s, secrets](const QString &id) -> TransferSlot::Factory {
+            if (id.isEmpty())
+                return [] { return std::make_unique<LocalFileSystem>(); };
+            return [s, secrets] { return std::make_unique<S3FileSystem>(s, nullptr, secrets); };
+        };
+        ends.label = [](const QString &) { return QString("S3"); };
+        ends.mayAsk = [](const QString &) { return false; };
+        TransferEngine engine(ends, m_dir.filePath("journal.db"));
+        QTRY_VERIFY(engine.idle());
+        // Slow parts, so the pause lands with some parts sent.
+        fake.fault({{"op", "UploadPart"}, {"action", "slow"}, {"delay", 1.0}, {"after", 2}, {"times", 6}});
+        engine.add({}, m_dir.path(), {{"big.bin", false, size, 0}}, "s3", "/media");
+        QTRY_VERIFY(!engine.question().isEmpty());
+        engine.answer(int(ConflictChoice::KeepBoth), false);
+        QTRY_VERIFY_WITH_TIMEOUT(engine.data(engine.index(0), TransferEngine::DoneRole).toDouble() >= (32 << 20), 20000);
+        engine.pause(0);
+        QTRY_COMPARE_WITH_TIMEOUT(engine.data(engine.index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused), 20000);
+        QCOMPARE(fake.uploads().size(), 1);
+        QCOMPARE(fake.uploads().first()["key"].toString(), QString("big (2).bin"));
+        engine.cancel(0);
+        QCOMPARE(engine.rowCount(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(fake.uploads().isEmpty(), 10000);
+        QCOMPARE(fake.objects("media").keys(), QStringList{"big.bin"});
     }
 
     // A busy or failing server is tried again by the queue until it answers.

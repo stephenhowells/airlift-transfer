@@ -139,6 +139,9 @@ Capabilities S3FileSystem::capabilities() const {
 
 void S3FileSystem::interrupt() {
     m_http.interrupt();
+    QMutexLocker locker(&m_clientsLock);
+    for (HttpClient *client : std::as_const(m_clients))
+        client->interrupt();
 }
 
 qint64 S3FileSystem::partSize(qint64 size) {
@@ -862,10 +865,14 @@ public:
         m_headers.append({"Content-Type", type.toUtf8()});
         if (options.modified > 0)
             m_headers.append({"x-amz-meta-mtime", rcloneTime(options.modified)});
+        QMutexLocker locker(&m_fs->m_clientsLock);
+        m_fs->m_clients.append(&m_http);
     }
     ~S3WriteStream() override {
         if (!m_done)
             abort(false);
+        QMutexLocker locker(&m_fs->m_clientsLock);
+        m_fs->m_clients.removeOne(&m_http);
     }
 
     // Carrying on: the parts already there, from ListParts.

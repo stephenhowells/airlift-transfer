@@ -961,9 +961,12 @@ public:
         m_buffer.resize(m_chunk);
     }
     ~SftpReadStream() override {
-        if (!alive())
-            return;
+        // Freed even when the connection is gone; only waited for when not.
         drain();
+        // Closing on a dropped session fails at once but frees the handle;
+        // after a reconnect the session it belonged to is gone.
+        if (m_generation != m_fs->m_generation)
+            return;
         for (int i = 0; i < m_count; ++i)
             sftp_close(m_files[i]);
     }
@@ -1187,12 +1190,12 @@ public:
         if (m_committed || m_aborted)
             return;
         m_aborted = true;
-        if (!alive())
-            return;
         drain();
-        if (m_file)
+        if (m_file && m_generation == m_fs->m_generation)
             sftp_close(m_file);
         m_file = nullptr;
+        if (!alive())
+            return;
         if (!keep && !m_direct)
             sftp_unlink(m_fs->m_sftp, writtenPath().toUtf8().constData());
     }
@@ -1290,7 +1293,9 @@ FsError SftpFileSystem::openRead(const QString &path, qint64 offset, std::unique
 }
 
 FsError SftpFileSystem::openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) {
-    return withConnection(token, true, [&]() -> FsError {
+    // Not sent again after a drop: the server may have made the file
+    // before the answer was lost. The queue tries again instead.
+    return withConnection(token, false, [&]() -> FsError {
         const QString folder = Paths::parent(options.path);
         const bool resuming = !options.direct && !options.partial.isEmpty();
         QString written = options.direct ? Paths::name(options.path)
@@ -1318,7 +1323,9 @@ FsError SftpFileSystem::openWrite(const WriteOptions &options, std::unique_ptr<W
                 return FsError(FsError::SourceChanged, tr("The partial file couldn't be carried on, so this starts again."));
             }
         } else {
-            const int flags = O_WRONLY | O_CREAT | (options.direct && options.replace ? O_TRUNC : O_EXCL);
+            // A partial's name holds the job's own ID, so a file there is
+            // what an earlier try of this job left: it is started over.
+            const int flags = O_WRONLY | O_CREAT | (!options.direct || options.replace ? O_TRUNC : O_EXCL);
             handle = sftp_open(m_sftp, Paths::join(folder, written).toUtf8().constData(), flags, 0600);
             // Upload-only folders take a file but no temporary one beside it.
             if (!handle && !options.direct && sftp_get_error(m_sftp) == SSH_FX_PERMISSION_DENIED) {
