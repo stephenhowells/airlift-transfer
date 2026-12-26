@@ -545,7 +545,11 @@ private slots:
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message));
         QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
 
-        FakeS3 other(config("aws"), script());
+        // Like MinIO with --no-compat, which keeps a PUT's MD5 as its ETag
+        // only when asked to with Content-MD5.
+        QJsonObject noCompat = config("aws");
+        noCompat.insert("noCompat", true);
+        FakeS3 other(noCompat, script());
         other.put("media", "photo.raw", bytes);
         auto elsewhere = open(server(other), Secret);
         job.plan.id = "m4";
@@ -560,6 +564,16 @@ private slots:
         out = send(*elsewhere, local, job);
         QCOMPARE(out.error.kind, FsError::Integrity);
         QVERIFY(!QFile::exists(dir.filePath("elsewhere-damaged.raw")));
+
+        // A file Airlift put there comes back checked.
+        Send up = upload(dir.filePath("photo.raw"), "/media/sent.raw");
+        QCOMPARE(send(local, *elsewhere, up).result, TransferOutcome::Done);
+        job.plan.id = "m6";
+        job.plan.sourcePath = "/media/sent.raw";
+        job.plan.destPath = dir.filePath("sent.raw");
+        out = send(*elsewhere, local, job);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " " + out.error.detail));
+        QVERIFY2(out.notes.isEmpty(), qPrintable(out.notes.join(" ")));
     }
 
     // A busy or failing server is tried again by the queue until it answers.

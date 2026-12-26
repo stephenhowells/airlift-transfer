@@ -288,6 +288,9 @@ class FakeS3:
         self.domain = (cfg.get("domain") or "").lower()
         self.min_part = int(cfg.get("minPartSize", 5 * 1024 * 1024))
         self.write_interval = float(cfg.get("sameKeyWriteInterval", 0) or 0)
+        # MinIO started with --no-compat: a PUT without Content-MD5 gets a
+        # random ETag, not its MD5.
+        self.no_compat = bool(cfg.get("noCompat", False))
         # Real S3 pages listings at 1,000 keys; tests page sooner.
         self.page_size = int(cfg.get("pageSize", 1000))
         self.creds = {c["accessKey"]: c for c in cfg.get("credentials", [])}
@@ -715,6 +718,8 @@ class Handler(BaseHTTPRequestHandler):
     def op_PutObject(self):
         ctype, meta = self.request_meta()
         etag = md5_etag(self.body)
+        if self.fake.no_compat and "Content-MD5" not in self.headers:
+            etag = '"%s"' % secrets.token_hex(16)
         fake = self.fake
         with fake.lock:
             now = fake.now()

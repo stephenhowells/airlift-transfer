@@ -915,6 +915,9 @@ public:
         if (!replace)
             conditional.append(qMakePair(QByteArray("If-None-Match"), QByteArray("*")));
         if (!m_multipart) {
+            // Asked for, the MD5 becomes the ETag even where a service would
+            // make its own (MinIO with --no-compat), so downloads can check it.
+            conditional.append(qMakePair(QByteArray("Content-MD5"), md5Base64(m_buffer)));
             m_fs->spaceWrite(at.bucket, at.key);
             const HttpResponse response = m_fs->send(m_http, {"PUT", at.bucket, at.key, {}, conditional, m_buffer}, token);
             if (response.status != 200)
