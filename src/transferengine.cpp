@@ -93,7 +93,9 @@ QVariant TransferEngine::data(const QModelIndex &index, int role) const {
         return {};
     switch (role) {
     case NameRole: return FileEntry::visibleName(Paths::name(j->target.isEmpty() ? j->destPath : j->target));
-    case DetailRole: return endLabel(j->dest, Paths::parent(j->destPath));
+    // An edit's copy here is in a folder nobody named: the server is
+    // what the row is about, as it is for the edit's saves.
+    case DetailRole: return j->onDone && j->dest.isEmpty() ? endLabel(j->source, {}) : endLabel(j->dest, Paths::parent(j->destPath));
     case StateRole: return int(j->state);
     case ProgressRole:
         if (j->kind == 1)
@@ -131,11 +133,17 @@ QString TransferEngine::endLabel(const QString &source, const QString &folder) c
 }
 
 TransferEngine::Job *TransferEngine::append(std::unique_ptr<Job> j) {
-    beginInsertRows({}, int(m_jobs.size()), int(m_jobs.size()));
-    m_jobs.push_back(std::move(j));
+    // Someone is waiting on a file sent on its own (an edit), so it goes
+    // ahead of the copies still queued, after the others like it.
+    auto at = m_jobs.end();
+    if (j->onDone)
+        at = std::find_if(m_jobs.begin(), m_jobs.end(), [](const auto &other) { return other->state == Queued && !other->onDone; });
+    const int row = int(at - m_jobs.begin());
+    beginInsertRows({}, row, row);
+    Job *added = m_jobs.insert(at, std::move(j))->get();
     endInsertRows();
     emit countChanged();
-    return m_jobs.back().get();
+    return added;
 }
 
 void TransferEngine::save(const Job *j) {
@@ -939,9 +947,11 @@ bool TransferEngine::idle() const {
 }
 
 bool TransferEngine::active() const {
+    // A file sent on its own doesn't carry on after a restart; whoever
+    // sent it says what quitting would cost (EditSessions::sending).
     return std::any_of(m_jobs.begin(), m_jobs.end(), [](const auto &j) {
-        return j->state == Queued || j->state == Transferring || j->state == Scanning || j->state == RetryWait
-            || j->state == Asking;
+        return !j->onDone && (j->state == Queued || j->state == Transferring || j->state == Scanning || j->state == RetryWait
+            || j->state == Asking);
     });
 }
 

@@ -2,6 +2,7 @@
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QMutex>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QClipboard>
@@ -1278,8 +1279,11 @@ private slots:
             QTRY_COMPARE(left->path(), remote);
             QTRY_COMPARE(left->model()->rowCount(), 1);
             left->setCurrentIndex(0);
+            // A small file comes over the browsing connection, not the engine.
+            QSignalSpy queued(w.backend->transfers(), &QAbstractItemModel::rowsInserted);
             QTest::keyClick(window, Qt::Key_E);
             QTRY_COMPARE(w.edited.size(), 1);
+            QCOMPARE(queued.size(), 0);
             copy = w.edited.first();
             QVERIFY2(copy.startsWith(dir.filePath(".cache/airlift-transfer/edit/")), qPrintable(copy));
             QVERIFY(copy.endsWith("/notes.md"));
@@ -1365,6 +1369,46 @@ private slots:
             QTest::keyClick(window, Qt::Key_E);
             QTRY_COMPARE(w.edited.size(), 2);
             QCOMPARE(w.edited.last(), copy);
+
+            // A large file comes through the transfer engine: it shows in
+            // the strip, named for its server, and quitting while it comes
+            // costs nothing. Cancelled, it leaves nothing behind.
+            w.backend->edits()->setLargeAt(1024);
+            const QByteArray big(4096, 'b');
+            QVERIFY(write(remote + "/big.log", big));
+            left->reload();
+            QTRY_COMPARE(left->model()->rowCount(), 3);
+            left->setCurrentIndex(left->model()->find("big.log"));
+            const QMetaObject::Connection holdOpen = QObject::connect(engine, &QAbstractItemModel::rowsInserted,
+                                                                      [engine](const QModelIndex &, int first, int) { engine->pause(first); });
+            QTest::keyClick(window, Qt::Key_E);
+            QTRY_COMPARE(engine->rowCount(), 1);
+            QObject::disconnect(holdOpen);
+            QCOMPARE(engine->data(engine->index(0), TransferEngine::NameRole).toString(), QString("big.log"));
+            QCOMPARE(engine->data(engine->index(0), TransferEngine::DetailRole).toString(), QString("web-01"));
+            QCOMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused));
+            QVERIFY(!w.backend->edits()->sending());
+            QVERIFY(!engine->active());
+            const QDir edits(dir.filePath(".cache/airlift-transfer/edit"));
+            QCOMPARE(edits.entryList(QDir::Dirs | QDir::NoDotAndDotDot).size(), 2);
+            engine->cancel(0);
+            QTRY_COMPARE(engine->rowCount(), 0);
+            QTRY_COMPARE(edits.entryList(QDir::Dirs | QDir::NoDotAndDotDot).size(), 1);
+            QCOMPARE(w.edited.size(), 2);
+            // E again downloads it afresh and opens it; its saves go back
+            // over the file as it was read, without asking.
+            QTest::keyClick(window, Qt::Key_E);
+            QTRY_COMPARE(w.edited.size(), 3);
+            const QString bigCopy = w.edited.last();
+            QVERIFY(bigCopy.endsWith("/big.log") && bigCopy != copy);
+            QFile bigOpened(bigCopy);
+            QVERIFY(bigOpened.open(QIODevice::ReadOnly));
+            QCOMPARE(bigOpened.readAll(), big);
+            QVERIFY(write(bigCopy, "edited\n"));
+            QTRY_COMPARE(toastText->property("text").toString(), QString("Saved big.log to web-01."));
+            QFile bigOnServer(remote + "/big.log");
+            QVERIFY(bigOnServer.open(QIODevice::ReadOnly));
+            QCOMPARE(bigOnServer.readAll(), QByteArray("edited\n"));
             QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
         }
         // Every save reached the server, so the copy is gone.
@@ -2857,6 +2901,67 @@ private slots:
         QVERIFY(QFile::exists(dir.filePath("b/one.txt")));
         letGo = true;
         QTRY_COMPARE(engine.rowCount(), 0);
+    }
+
+    // A file sent on its own (an edit opened or saved) goes ahead of the
+    // copies still queued, after the one already moving, and isn't work
+    // that carries on after a restart.
+    void aFileSentOnItsOwnGoesAheadOfQueuedCopies() {
+        QTemporaryDir dir;
+        for (const char *folder : {"local", "a"})
+            QDir(dir.path()).mkpath(folder);
+        for (const char *name : {"held.txt", "queued.txt", "edit.txt"})
+            write(dir.filePath(QString("local/") + name), "x\n");
+        static std::atomic<bool> letGo;
+        static QMutex lock;
+        static QStringList opened;
+        letGo = false;
+        opened.clear();
+        struct Held : LocalFileSystem {
+            FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
+                             const CancelToken &token) override {
+                {
+                    QMutexLocker locked(&lock);
+                    opened << Paths::name(path);
+                }
+                while (path.contains("held") && !letGo && !token.stopped())
+                    QThread::msleep(10);
+                return LocalFileSystem::openRead(path, offset, stream, token);
+            }
+        };
+        TransferEngine::Ends ends;
+        ends.factory = [](const QString &) -> TransferSlot::Factory { return [] { return std::make_unique<Held>(); }; };
+        ends.label = [](const QString &id) { return id; };
+        // One session to the server, so one file at a time.
+        ends.limit = [](const QString &) { return 1; };
+        TransferEngine engine(ends, dir.filePath("state/journal.sqlite3"));
+        QTRY_VERIFY(engine.idle());
+        engine.add("", dir.filePath("local"), {{"held.txt", false, 2, 0}}, "a", dir.filePath("a"));
+        engine.add("", dir.filePath("local"), {{"queued.txt", false, 2, 0}}, "a", dir.filePath("a"));
+        QTRY_COMPARE(engine.data(engine.index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Transferring));
+        bool heard = false;
+        engine.send("", dir.filePath("local/edit.txt"), "a", dir.filePath("a/edit.txt"), std::nullopt,
+                    [&](const TransferOutcome &outcome) {
+                        QCOMPARE(outcome.result, TransferOutcome::Done);
+                        heard = true;
+                    });
+        QCOMPARE(engine.rowCount(), 3);
+        QCOMPARE(engine.data(engine.index(1), TransferEngine::NameRole).toString(), QString("edit.txt"));
+        QCOMPARE(engine.data(engine.index(2), TransferEngine::NameRole).toString(), QString("queued.txt"));
+        letGo = true;
+        QTRY_VERIFY(heard);
+        QTRY_COMPARE(engine.rowCount(), 0);
+        QCOMPARE(opened, (QStringList{"held.txt", "edit.txt", "queued.txt"}));
+
+        // Moving on its own, it leaves nothing to carry on.
+        letGo = false;
+        heard = false;
+        engine.send("", dir.filePath("local/held.txt"), "a", dir.filePath("a/held-again.txt"), std::nullopt,
+                    [&](const TransferOutcome &) { heard = true; });
+        QTRY_COMPARE(engine.data(engine.index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Transferring));
+        QVERIFY(!engine.active());
+        letGo = true;
+        QTRY_VERIFY(heard);
     }
 
     // One file that can't be read doesn't hold up its folder: the folder

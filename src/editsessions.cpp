@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QPointer>
+#include <QThreadPool>
 #include <QUuid>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -47,6 +48,8 @@ struct Fetched {
     FsError error;
     FileEntry entry;
     QByteArray hash;
+    // Too large for the browsing connection: nothing downloaded yet.
+    bool large = false;
 };
 
 } // namespace
@@ -60,8 +63,9 @@ EditSessions::EditSessions(Hooks hooks, const QString &folder, QObject *parent)
 }
 
 EditSessions::~EditSessions() {
+    // One still downloading holds nothing edited.
     for (const auto &[id, session] : m_sessions)
-        if (session->clean && !session->busy && !session->folder.isEmpty())
+        if (!session->folder.isEmpty() && (session->local.isEmpty() || (session->clean && !session->busy)))
             QDir(session->folder).removeRecursively();
 }
 
@@ -102,13 +106,15 @@ void EditSessions::edit(const QString &source, const QString &path) {
         if (Session *s = find(id))
             send(s, false);
     });
-    m_sessions.emplace(id, std::move(session));
     const QString folder = m_folder + QLatin1Char('/') + QUuid::createUuid().toString(QUuid::Id128).left(12);
+    session->folder = folder;
+    m_sessions.emplace(id, std::move(session));
     const QString local = folder + QLatin1Char('/') + Paths::name(path);
     const QString base = m_folder;
+    const qint64 largeAt = m_largeAt;
     connection->run<Fetched>(
         this,
-        [path, base, folder, local](FileSystem &fs, const CancelToken &token, RequestId) {
+        [path, base, folder, local, largeAt](FileSystem &fs, const CancelToken &token, RequestId) {
             Fetched fetched;
             if (!makePrivate(QFileInfo(base).path()) || !makePrivate(base) || !makePrivate(folder)) {
                 fetched.error = LocalFileSystem::writeError(EACCES, folder);
@@ -116,40 +122,62 @@ void EditSessions::edit(const QString &source, const QString &path) {
             }
             if ((fetched.error = fs.stat(path, fetched.entry, token)).failed())
                 return fetched;
+            // A large one goes through the transfer engine instead.
+            if ((fetched.large = fetched.entry.size >= largeAt))
+                return fetched;
             LocalFileSystem disk;
             const TransferOutcome outcome = copy(fs, disk, path, local, token);
             if (outcome.result != TransferOutcome::Done) {
                 fetched.error = outcome.error.failed() ? outcome.error : FsError(FsError::Cancelled, {});
-                QDir(folder).removeRecursively();
                 return fetched;
             }
             fetched.hash = hashOf(local);
             return fetched;
         },
-        [this, id, folder, local](RequestId, const Fetched &fetched) {
-            Session *session = find(id);
-            if (!session)
-                return;
-            session->busy = false;
-            if (fetched.error.failed()) {
-                if (fetched.error.kind != FsError::Cancelled)
-                    emit notice(fetched.error.message, true, fetched.error.detail);
-                drop(id);
-                return;
-            }
-            session->folder = folder;
-            session->local = local;
-            session->size = fetched.entry.size;
-            session->modified = fetched.entry.modified;
-            session->version = fetched.entry.version;
-            session->hash = fetched.hash;
-            m_watcher.addPath(folder);
-            m_watcher.addPath(local);
-            if (!m_hooks.open(local))
-                emit notice(tr("%1 couldn't be opened. Check that an app is set up for this kind of file.")
-                                .arg(FileEntry::visibleName(Paths::name(session->path))),
-                            true, {});
+        [this, id, source, path, folder, local](RequestId, const Fetched &fetched) {
+            if (fetched.error.failed())
+                return failed(id, folder, fetched.error);
+            if (!fetched.large)
+                return opened(id, folder, local, fetched.entry, fetched.hash);
+            const FileEntry entry = fetched.entry;
+            QPointer<EditSessions> self(this);
+            m_hooks.send(source, path, QString(), local, std::nullopt, [self, id, folder, local, entry](const TransferOutcome &outcome) {
+                if (!self)
+                    return;
+                if (outcome.result != TransferOutcome::Done)
+                    return self->failed(id, folder, outcome.error.failed() ? outcome.error : FsError(FsError::Cancelled, {}));
+                QtConcurrent::run(hashOf, local).then(self.data(), [self, id, folder, local, entry](const QByteArray &hash) {
+                    self->opened(id, folder, local, entry, hash);
+                });
+            });
         });
+}
+
+void EditSessions::opened(int id, const QString &folder, const QString &local, const FileEntry &entry, const QByteArray &hash) {
+    Session *session = find(id);
+    if (!session)
+        return;
+    session->busy = false;
+    session->folder = folder;
+    session->local = local;
+    session->size = entry.size;
+    session->modified = entry.modified;
+    session->version = entry.version;
+    session->hash = hash;
+    m_watcher.addPath(folder);
+    m_watcher.addPath(local);
+    if (!m_hooks.open(local))
+        emit notice(tr("%1 couldn't be opened. Check that an app is set up for this kind of file.")
+                        .arg(FileEntry::visibleName(Paths::name(session->path))),
+                    true, {});
+}
+
+void EditSessions::failed(int id, const QString &folder, const FsError &error) {
+    if (error.kind != FsError::Cancelled)
+        emit notice(error.message, true, error.detail);
+    drop(id);
+    // Off the window's thread: a partial download may be in it.
+    QThreadPool::globalInstance()->start([folder] { QDir(folder).removeRecursively(); });
 }
 
 void EditSessions::touched(const QString &path) {
@@ -196,7 +224,7 @@ void EditSessions::send(Session *session, bool replace) {
         expected.size = session->size;
         expected.modified = session->modified;
         expected.version = session->version;
-        self->m_hooks.send(session->local, session->source, session->path,
+        self->m_hooks.send(QString(), session->local, session->source, session->path,
                            replace ? std::nullopt : std::optional<FileEntry>(expected),
                            [self, id, hash](const TransferOutcome &outcome) {
                                if (self)

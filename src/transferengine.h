@@ -18,7 +18,8 @@
 class TransferEngine : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(int count READ rowCount NOTIFY countChanged)
-    // Something is queued, running or waiting to carry on.
+    // Something is queued, running or waiting to carry on (send()'s files
+    // aren't: they don't carry on after a restart).
     Q_PROPERTY(bool active READ active NOTIFY summaryChanged)
     // For the strip: what is moving, how fast, and what is left.
     Q_PROPERTY(QVariantMap summary READ summary NOTIFY summaryChanged)
@@ -69,13 +70,14 @@ public:
     // Sends `items` from a folder on one end into a folder on another.
     void add(const QString &source, const QString &sourceFolder, const QList<Item> &items, const QString &dest,
              const QString &destFolder);
-    // Sends one file on its own, as edit on save does: it replaces what is
-    // at `destPath` without asking, but only while that is still
-    // `expected`, when given (FsError::Conflict otherwise). It shows in the
-    // strip and is retried like any transfer, on a slot of its own, so
-    // browsing isn't held up; it is kept out of the journal and of batch
-    // messages. `done` hears once, when it has left the list: landed,
-    // failed for good, or cancelled.
+    // Sends one file on its own, as edit on save does (a large file opened,
+    // each save): it replaces what is at `destPath` without asking, but
+    // only while that is still `expected`, when given (FsError::Conflict
+    // otherwise). It shows in the strip and is retried like any transfer,
+    // on a slot of its own, so browsing isn't held up; someone is waiting
+    // on it, so it goes ahead of the copies still queued. It is kept out of
+    // the journal, of batch messages and of `active`. `done` hears once,
+    // when it has left the list: landed, failed for good, or cancelled.
     void send(const QString &source, const QString &sourcePath, const QString &dest, const QString &destPath,
               const std::optional<FileEntry> &expected, std::function<void(const TransferOutcome &)> done);
     // The rows arriving in a folder, for the panes showing it.

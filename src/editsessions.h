@@ -11,7 +11,10 @@
 #include "transfer.h"
 
 // Edit on save (E): a server's file is downloaded into a private folder
-// and opened in the desktop's editor; each save, including one that
+// and opened in the desktop's editor. A small file comes over the browsing
+// connection, which is quickest; a large one (`largeAt` bytes or more) goes
+// through the transfer engine, so browsing isn't held up and the download
+// can be paused, cancelled or carried on after a drop. Each save, including one that
 // replaces the file rather than writing into it, is sent back a moment
 // after the last write, through the transfer engine, so browsing that
 // server isn't held up while it goes. If the server's copy changed since
@@ -33,17 +36,18 @@ public:
         std::function<QString(const QString &source)> label;
         // Opens the private copy in the desktop's editor.
         std::function<bool(const QString &path)> open;
-        // Sends the copy at `local` to `path` on `source`, replacing only
-        // `expected` when given (TransferEngine::send).
-        std::function<void(const QString &local, const QString &source, const QString &path,
+        // Sends a file between this computer ("") and a server, replacing
+        // only `expected` when given (TransferEngine::send).
+        std::function<void(const QString &source, const QString &sourcePath, const QString &dest, const QString &destPath,
                            const std::optional<FileEntry> &expected, Done done)>
             send;
     };
 
     // Copies go in `folder`/<session>, each folder the user's alone.
     EditSessions(Hooks hooks, const QString &folder, QObject *parent = nullptr);
-    // Removes the copies whose every save reached the server; a copy
-    // with changes the server hasn't got is kept.
+    // Removes the copies whose every save reached the server, and any
+    // download not yet opened; a copy with changes the server hasn't got
+    // is kept.
     ~EditSessions() override;
 
     // Downloads the file and opens it, or opens the copy already edited.
@@ -52,6 +56,9 @@ public:
     Q_INVOKABLE void replace(int id);
     // How long after the last write a save is sent (the tests shorten it).
     void setPause(int ms) { m_pause = ms; }
+    // From what size a file opened goes through the transfer engine (the
+    // tests lower it).
+    void setLargeAt(qint64 bytes) { m_largeAt = bytes; }
     // Where a session's copy is, for the tests.
     QString copyOf(const QString &source, const QString &path) const;
     bool sending() const;
@@ -80,6 +87,10 @@ private:
         QTimer pause;
     };
     Session *find(int id) const;
+    // The copy is in place: watch it and open it.
+    void opened(int id, const QString &folder, const QString &local, const FileEntry &entry, const QByteArray &hash);
+    // The download didn't arrive: say why, unless it was cancelled.
+    void failed(int id, const QString &folder, const FsError &error);
     void touched(const QString &path);
     void send(Session *session, bool replace);
     void sent(int id, const QByteArray &hash, const TransferOutcome &outcome);
@@ -89,6 +100,8 @@ private:
     Hooks m_hooks;
     QString m_folder;
     int m_pause = 1000;
+    // 10 MB, as sizes are shown.
+    qint64 m_largeAt = 10000000;
     int m_next = 1;
     std::map<int, std::unique_ptr<Session>> m_sessions;
     QFileSystemWatcher m_watcher;

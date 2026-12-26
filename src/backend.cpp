@@ -133,8 +133,10 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
     edits.connection = [this](const QString &source) { return m_servers.connection(source); };
     edits.label = ends.label;
     edits.open = [this](const QString &path) { return editor(path); };
-    edits.send = [this](const QString &local, const QString &source, const QString &path, const std::optional<FileEntry> &expected,
-                        EditSessions::Done done) { m_transfers->send(QString(), local, source, path, expected, std::move(done)); };
+    edits.send = [this](const QString &source, const QString &sourcePath, const QString &dest, const QString &destPath,
+                        const std::optional<FileEntry> &expected, EditSessions::Done done) {
+        m_transfers->send(source, sourcePath, dest, destPath, expected, std::move(done));
+    };
     m_edits = std::make_unique<EditSessions>(edits, m_folders.cache + QStringLiteral("/edit"));
     connect(m_edits.get(), &EditSessions::notice, this, &Backend::notice);
     // Each pane lists what is arriving in the folder it shows, and fills
