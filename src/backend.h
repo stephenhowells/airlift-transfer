@@ -10,6 +10,7 @@
 #include "batchrename.h"
 #include "connection.h"
 #include "editsessions.h"
+#include "syncsession.h"
 #include "filepicker.h"
 #include "pane.h"
 #include "preview.h"
@@ -44,6 +45,8 @@ class Backend : public QObject {
     Q_PROPERTY(TransferEngine *transfers READ transfers CONSTANT)
     // Files on servers being edited (E), sent back on each save.
     Q_PROPERTY(EditSessions *edits READ edits CONSTANT)
+    // The sync dialog's comparison and list (S).
+    Q_PROPERTY(SyncSession *sync READ sync CONSTANT)
 
 public:
     // Where settings and state are kept, and the folder shown as "~"; the
@@ -77,6 +80,7 @@ public:
     ServerLibrary *serverLibrary() { return &m_servers; }
     TransferEngine *transfers() { return m_transfers.get(); }
     EditSessions *edits() { return m_edits.get(); }
+    SyncSession *sync() { return m_sync.get(); }
     // Sends these items in a pane to the folder the other pane shows (T).
     Q_INVOKABLE void transfer(int side, const QStringList &names);
     // Files dropped on a pane from another app, or the other pane: each
@@ -134,6 +138,9 @@ public:
     Q_INVOKABLE QVariantList planRenames(int side, const QStringList &names, const QVariantMap &rules);
     // Renames them as planned, with Z to undo, unless any row has a problem.
     Q_INVOKABLE void batchRename(int side, const QStringList &names, const QVariantMap &rules);
+    // Compares the folder in `side`'s pane with the other pane's, for the
+    // sync dialog; false (and a notice) when the two can't be synced.
+    Q_INVOKABLE bool openSync(int side);
     Q_INVOKABLE int makeFolder(int side, const QString &name);
     // A folder typed in (Ctrl+L): "~", "~/Code", a path from the folder
     // shown, or a file:// address. A file opens its folder with it selected.
@@ -236,6 +243,8 @@ private:
     // and keyring.
     std::unique_ptr<TransferEngine> m_transfers;
     std::unique_ptr<EditSessions> m_edits;
+    std::unique_ptr<SyncSession> m_sync;
+    QString m_syncIgnore;
     std::unique_ptr<FilePicker> m_picker;
     Pane *m_left = nullptr;
     Pane *m_right = nullptr;

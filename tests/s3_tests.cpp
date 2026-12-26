@@ -4,6 +4,7 @@
 
 #include "connection.h"
 #include "fakes3.h"
+#include "synchelpers.h"
 #include "localfilesystem.h"
 #include "processsetup.h"
 #include "prompter.h"
@@ -619,6 +620,58 @@ private slots:
         const TransferOutcome out = sent.get();
         QCOMPARE(out.result, TransferOutcome::Failed);
         QCOMPARE(out.error.kind, FsError::Network);
+    }
+
+    // A sync to a bucket sends what's new and changed (a changed file only
+    // over the version listed, matched by ETag though a listing's date is
+    // the upload time), deletes what is only there, a folder with all of
+    // it, and leaves nothing for a second comparison to find: the upload
+    // times there are newer, and taken as the same. By checksum it agrees.
+    void aSyncToABucketLeavesNothingToDo() {
+        FakeS3 fake(config("aws"), script());
+        QVERIFY(fake.running());
+        const QString here = m_dir.filePath("site");
+        const qint64 t = QDateTime::currentMSecsSinceEpoch() - 3600000;
+        QDir().mkpath(here + "/images");
+        QVERIFY(writeAt(here + "/index.html", "<h1>new</h1>", t + 60000));
+        QVERIFY(writeAt(here + "/images/logo.png", "png", t));
+        QVERIFY(writeAt(here + "/same.txt", "same", t));
+        fake.put("media", "www/index.html", "<h1>older</h1>");
+        fake.put("media", "www/same.txt", "same");
+        fake.put("media", "www/stale.txt", "stale");
+        fake.put("media", "www/old/drafts/a.md", "draft");
+        fake.put("media", "www/old/b.md", "b");
+        auto fs = open(server(fake), Secret);
+        const SyncRound round = syncRound(*fs, here, "/media/www");
+        QVERIFY2(!round.error.failed(), qPrintable(round.error.message));
+        QCOMPARE(round.first, QStringList({"New images", "New images/logo.png", "Changed index.html", "Extra old, 3 inside",
+                                           "Extra stale.txt"}));
+        QVERIFY2(!round.prepared.error.failed(), qPrintable(round.prepared.error.message + " " + round.prepared.error.detail));
+        QVERIFY2(round.prepared.changed.isEmpty(), qPrintable(round.prepared.changed.join(' ')));
+        QCOMPARE(round.prepared.removed, 5);
+        QVERIFY2(round.failures.isEmpty(), qPrintable(round.failures.join('\n')));
+        QVERIFY2(round.second.isEmpty(), qPrintable(round.second.join('\n')));
+        QStringList keys = fake.objects("media").keys();
+        keys.sort();
+        QCOMPARE(keys, QStringList({"www/images/", "www/images/logo.png", "www/index.html", "www/same.txt"}));
+
+        // The same by checksum: every file's MD5 matches.
+        LocalFileSystem local;
+        SyncTree from, to;
+        std::atomic<int> count{0};
+        QVERIFY(!walkTree(local, here, IgnoreRules(), from, count, CancelToken()).failed());
+        QVERIFY(!walkTree(*fs, "/media/www", IgnoreRules(), to, count, CancelToken()).failed());
+        const QStringList wanted = sumsWanted(from, to);
+        QCOMPARE(wanted.size(), 3);
+        SyncSums fromSums, toSums;
+        QVERIFY(!sumsOf(local, here, wanted, fromSums, count, CancelToken()).failed());
+        QVERIFY(!sumsOf(*fs, "/media/www", wanted, toSums, count, CancelToken()).failed());
+        QCOMPARE(toSums.size(), 3);
+        QCOMPARE(toSums, fromSums);
+        SyncOptions sums;
+        sums.checksums = true;
+        sums.destKeepsTimes = false;
+        QVERIFY(compareTrees(from, to, sums, fromSums, toSums).items.isEmpty());
     }
 
     // Paused between reading a chunk and writing it, with parts still in

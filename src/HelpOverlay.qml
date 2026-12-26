@@ -100,6 +100,7 @@ Popup {
                         ],
                         [
                             { keys: "T", action: qsTr("Send to the other pane") },
+                            { keys: "S", action: qsTr("Sync with the other pane; S again swaps the direction") },
                             { keys: "P", action: qsTr("Transfers: Space pauses, X cancels, R retries") },
                             { keys: "Space", action: qsTr("Preview; J and K move on") },
                             { keys: "E", action: qsTr("Edit, sending each save back") },

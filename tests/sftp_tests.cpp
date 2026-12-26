@@ -23,6 +23,7 @@
 #include "transfer.h"
 #include "fakesshserver.h"
 #include "sshd.h"
+#include "synchelpers.h"
 
 namespace {
 
@@ -201,6 +202,48 @@ class SftpTests : public QObject {
     }
 
 private slots:
+    // A sync to a server sends what's new and changed, keeping each file's
+    // modified time, deletes what is only there, folders with what is in
+    // them, and leaves nothing for a second comparison to find.
+    void aSyncToAServerLeavesNothingToDo() {
+        Sshd sshd;
+        sshd.authorize(sshd.makeKey("id_ed25519"));
+        QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+        QVERIFY(sshd.start());
+        Asker asker;
+        MemorySecretStore secrets;
+        asker.accept();
+        auto connection = connect(server(sshd), sshd, asker, secrets);
+        QTemporaryDir dir;
+        const QString here = dir.filePath("site"), there = sshd.path("www");
+        const qint64 t = QDateTime::currentMSecsSinceEpoch() - 3600000;
+        QDir().mkpath(here + "/images");
+        QDir().mkpath(there + "/old/drafts");
+        QVERIFY(writeAt(here + "/index.html", "<h1>new</h1>", t + 60000));
+        QVERIFY(writeAt(there + "/index.html", "<h1>old</h1>", t));
+        QVERIFY(writeAt(here + "/images/logo.png", "png", t));
+        QVERIFY(writeAt(here + "/same.txt", "same", t));
+        QVERIFY(writeAt(there + "/same.txt", "same", t));
+        QVERIFY(writeAt(there + "/stale.txt", "stale", t));
+        QVERIFY(writeAt(there + "/old/drafts/a.md", "draft", t));
+        SyncRound round;
+        QVERIFY(!call(*connection, [&](FileSystem &remote, const CancelToken &) {
+                    round = syncRound(remote, here, there);
+                    return round.error;
+                }).failed());
+        QCOMPARE(round.first, QStringList({"New images", "New images/logo.png", "Changed index.html", "Extra old, 2 inside",
+                                           "Extra stale.txt"}));
+        QVERIFY2(!round.prepared.error.failed(), qPrintable(round.prepared.error.message));
+        QCOMPARE(round.prepared.removed, 4);
+        QVERIFY2(round.failures.isEmpty(), qPrintable(round.failures.join('\n')));
+        QVERIFY2(round.second.isEmpty(), qPrintable(round.second.join('\n')));
+        QFile index(there + "/index.html");
+        QVERIFY(index.open(QIODevice::ReadOnly));
+        QCOMPARE(index.readAll(), QByteArray("<h1>new</h1>"));
+        QVERIFY(QFile::exists(there + "/images/logo.png"));
+        QVERIFY(!QFile::exists(there + "/old") && !QFile::exists(there + "/stale.txt"));
+    }
+
     // Up and down through a partial, carrying on after a stop from what
     // the server acknowledged, and a cancelled Replace that leaves the
     // server's file as it was.

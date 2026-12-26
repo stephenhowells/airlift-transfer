@@ -84,9 +84,13 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
         return failed(looked);
     // Checked just before writing, on the session that writes, so a change
     // made meanwhile is never written over unasked.
+    // A version (S3's ETag) names the contents exactly, where a listing's
+    // date may differ from a stat's (the upload time beside the kept
+    // modified time); otherwise the date must match.
     if (const auto &expected = plan.expected) {
-        const bool same = !looked.failed() && existing.size == expected->size && existing.modified == expected->modified
-                       && (expected->version.isEmpty() || existing.version.isEmpty() || existing.version == expected->version);
+        const bool versioned = !expected->version.isEmpty() && !existing.version.isEmpty();
+        const bool same = !looked.failed() && existing.type == expected->type && existing.size == expected->size
+                       && (versioned ? existing.version == expected->version : existing.modified == expected->modified);
         if (!same)
             return failed(FsError(FsError::Conflict, Transfer::tr("%1 changed since Airlift last read it.")
                                                          .arg(FileEntry::visibleName(Paths::name(target)))));

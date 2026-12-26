@@ -139,6 +139,25 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
     };
     m_edits = std::make_unique<EditSessions>(edits, m_folders.cache + QStringLiteral("/edit"));
     connect(m_edits.get(), &EditSessions::notice, this, &Backend::notice);
+    SyncSession::Hooks sync;
+    sync.connection = [this](const QString &source) { return connectionFor(source); };
+    sync.label = ends.label;
+    sync.send = [this](const QString &source, const QString &sourceFolder, const QList<TransferEngine::Copy> &copies,
+                       const QString &dest, const QString &destFolder) {
+        m_transfers->addCopies(source, sourceFolder, copies, dest, destFolder);
+    };
+    sync.changed = [this](const QString &source, const QString &folder) {
+        for (Pane *pane : {m_left, m_right})
+            if (pane->source() == source && (pane->path() == folder || pane->path().startsWith(Paths::join(folder, QString()))))
+                pane->reload();
+    };
+    m_sync = std::make_unique<SyncSession>(sync);
+    m_sync->setIgnore(m_syncIgnore);
+    connect(m_sync.get(), &SyncSession::notice, this, &Backend::notice);
+    connect(m_sync.get(), &SyncSession::ignoreChanged, this, [this] {
+        m_syncIgnore = m_sync->ignore();
+        saveConfig();
+    });
     // Each pane lists what is arriving in the folder it shows, and fills
     // those rows as the bytes land.
     const auto showArrivals = [this] {
@@ -1043,6 +1062,8 @@ void Backend::loadConfig() {
     m_sort.field = SortOrder::Field(std::clamp(sort.value("field").toInt(), 0, 2));
     m_sort.descending = sort.value("descending").toBool();
     m_divider = std::clamp(config.value("divider").toDouble(0.5), 0.2, 0.8);
+    // Rules cleared on purpose stay cleared.
+    m_syncIgnore = config.contains("syncIgnore") ? config.value("syncIgnore").toString() : IgnoreRules::defaults();
     m_servers.load(config.value("servers").toArray());
 }
 
@@ -1054,6 +1075,7 @@ void Backend::saveConfig() {
                              {"showHidden", m_showHidden},
                              {"sort", QJsonObject{{"field", int(m_sort.field)}, {"descending", m_sort.descending}}},
                              {"divider", m_divider},
+                             {"syncIgnore", m_syncIgnore},
                              {"servers", m_servers.toJson()}};
     if (!writePrivate(m_folders.config + "/config.json", config))
         emit notice(tr("Your settings couldn't be saved in %1.").arg(m_folders.config), true, {});
@@ -1118,6 +1140,29 @@ void Backend::transfer(int side, const QStringList &names) {
         items << TransferEngine::Item{name, entry.type == FileEntry::Folder, entry.size, entry.modified};
     }
     m_transfers->add(from->source(), from->path(), items, to->source(), to->path());
+}
+
+bool Backend::openSync(int side) {
+    Pane *from = pane(side), *to = pane(side == 1 ? 0 : 1);
+    if (from->path().isEmpty() || from->failed() || to->path().isEmpty() || to->failed()) {
+        emit notice(tr("Open a folder in each pane to sync them."), true, {});
+        return false;
+    }
+    if (from->source() == to->source()) {
+        const auto inside = [](const QString &folder, const QString &path) {
+            return path == folder || path.startsWith(Paths::join(folder, QString()));
+        };
+        if (from->path() == to->path()) {
+            emit notice(tr("The other pane shows this same folder. Open another folder there first."), true, {});
+            return false;
+        }
+        if (inside(from->path(), to->path()) || inside(to->path(), from->path())) {
+            emit notice(tr("One folder is inside the other, so they can't be synced. Choose two separate folders."), true, {});
+            return false;
+        }
+    }
+    m_sync->open(from->source(), from->path(), to->source(), to->path());
+    return true;
 }
 
 void Backend::dropUrls(int side, const QList<QUrl> &urls) {

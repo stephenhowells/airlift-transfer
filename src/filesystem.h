@@ -61,6 +61,9 @@ struct Capabilities {
         // checked by its size alone.
         SizeOnlyReads = 1 << 13,
         SizeOnlyWrites = 1 << 14,
+        // Can say a file's MD5 (md5()), worked out or kept by the server,
+        // for sync to compare contents rather than dates.
+        Md5 = 1 << 15,
     };
     int flags = 0;
     bool has(Flag flag) const { return flags & flag; }
@@ -168,6 +171,13 @@ public:
     virtual FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
                              const CancelToken &token) = 0;
     virtual FsError openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) = 0;
+    // The file's MD5, or empty when this one has none to give (an S3
+    // object sent in parts). Only with the Md5 capability.
+    virtual FsError md5(const QString &path, QByteArray &md5, const CancelToken &token) {
+        Q_UNUSED(path) Q_UNUSED(token)
+        md5.clear();
+        return FsError(FsError::NotSupported, {});
+    }
     // An address to share the item at: a public one, or one presigned for
     // `seconds`. Only with the PublicLink or PresignedLink capability.
     virtual FsError link(const QString &path, qint64 seconds, QString &url, const CancelToken &token) {

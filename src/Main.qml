@@ -51,7 +51,7 @@ ApplicationWindow {
                                    || nameDialog.visible || picker.visible || info.visible || details.visible
                                    || serverDialog.visible || signIn.visible || permissions.visible
                                    || conflict.visible || transferStrip.open || transferMenu.visible
-                                   || batchRename.visible || preview.visible
+                                   || batchRename.visible || preview.visible || syncDialog.visible
 
     // What a pane's file system can do (Capabilities in filesystem.h).
     readonly property int canChangePermissions: 2
@@ -211,6 +211,12 @@ ApplicationWindow {
                               win.height - optionsMenu.implicitHeight - Math.round(win.ui))
     }
 
+    // Compares this pane's folder with the other's; the dialog lists the changes.
+    function openSync() {
+        if (backend.openSync(win.side))
+            syncDialog.open()
+    }
+
     function showDetails(message, detail) {
         details.show(message, detail)
     }
@@ -218,6 +224,7 @@ ApplicationWindow {
     Shortcut { sequence: "?"; enabled: !win.typing || help.visible; onActivated: help.visible ? help.close() : help.open() }
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: win.close() }
     Shortcut { sequence: "T"; enabled: !win.typing; onActivated: backend.transfer(win.side, win.focused.selection()) }
+    Shortcut { sequence: "S"; enabled: !win.typing; onActivated: win.openSync() }
     Shortcut { sequence: "P"; enabled: !win.typing; onActivated: transferStrip.show() }
     Shortcut { sequences: ["J", "Down"]; enabled: !win.typing; onActivated: win.focused.step(1) }
     Shortcut { sequences: ["K", "Up"]; enabled: !win.typing; onActivated: win.focused.step(-1) }
@@ -594,6 +601,7 @@ ApplicationWindow {
         }
         AirliftMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
         AirliftMenuItem { text: qsTr("Go to Folder…"); onTriggered: win.focusedView.openPath() }
+        AirliftMenuItem { text: qsTr("Sync Folders…"); onTriggered: win.openSync() }
         AirliftSeparator {}
         AirliftMenuItem {
             text: qsTr("Show Hidden Files")
@@ -772,6 +780,12 @@ ApplicationWindow {
         property int request: -1
     }
     BatchRenameDialog { id: batchRename; objectName: "batchRename" }
+    SyncDialog {
+        id: syncDialog
+        objectName: "syncDialog"
+        confirm: confirm
+        onShowDetails: (message, detail) => win.showDetails(message, detail)
+    }
     PreviewDialog {
         id: preview
         objectName: "preview"

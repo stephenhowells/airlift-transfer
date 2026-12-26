@@ -70,6 +70,19 @@ public:
     // Sends `items` from a folder on one end into a folder on another.
     void add(const QString &source, const QString &sourceFolder, const QList<Item> &items, const QString &dest,
              const QString &destFolder);
+    // One file of a sync, by its path below the synced folders. A file
+    // that replaces another replaces only that one (`replacing`, as listed):
+    // anything else there by then fails with FsError::Conflict. Without it,
+    // a file already there is asked about, as any taken name is.
+    struct Copy {
+        QString path;
+        qint64 size = -1;
+        std::optional<FileEntry> replacing;
+    };
+    // Sends files below `sourceFolder` to the same places below `destFolder`,
+    // whose folders are there already, as one batch.
+    void addCopies(const QString &source, const QString &sourceFolder, const QList<Copy> &copies, const QString &dest,
+                   const QString &destFolder);
     // Sends one file on its own, as edit on save does (a large file opened,
     // each save): it replaces what is at `destPath` without asking, but
     // only while that is still `expected`, when given (FsError::Conflict

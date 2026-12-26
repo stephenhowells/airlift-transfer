@@ -74,6 +74,8 @@ bool unixLine(const QString &line, FileEntry &entry, const QDateTime &now) {
     const qsizetype from = start.capturedEnd();
     QString sizeText, name, middle;
     qint64 modified = 0;
+    // A listing line shows minutes, or for an older file only the date.
+    qint64 within = 60000;
     if (const auto m = named.match(line, from - 1); m.hasMatch() && monthOf(m.captured(2)) > 0) {
         const int month = monthOf(m.captured(2)), day = m.captured(3).toInt();
         const QString when = m.captured(4);
@@ -87,6 +89,7 @@ bool unixLine(const QString &line, FileEntry &entry, const QDateTime &now) {
                 modified = utc(year - 1, month, day, hour, minute);
         } else {
             modified = utc(QStringView(when).left(4).toInt(), month, day, 0, 0);
+            within = qint64(86400000);
         }
         sizeText = m.captured(1);
         name = m.captured(5);
@@ -110,6 +113,7 @@ bool unixLine(const QString &line, FileEntry &entry, const QDateTime &now) {
                                                                        : FileEntry::Special;
     entry.mode = modeOf(start.captured(2));
     entry.modified = modified;
+    entry.modifiedWithin = within;
     // A device has no size, and a folder's is its directory block, as in MLSD.
     entry.size = sizeText.contains(QLatin1Char(',')) || entry.type == FileEntry::Folder ? 0 : sizeText.toLongLong();
     // Between the permissions and the size: a link count, then the owner,
@@ -156,6 +160,7 @@ bool dosLine(const QString &line, FileEntry &entry) {
         hour = 0;
     entry = FileEntry();
     entry.modified = utc(year, m.captured(1).toInt(), m.captured(2).toInt(), hour, m.captured(5).toInt());
+    entry.modifiedWithin = 60000;
     if (!m.captured(7).isEmpty()) {
         entry.type = FileEntry::Folder;
         entry.name = m.captured(7);

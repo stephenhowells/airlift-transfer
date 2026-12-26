@@ -168,7 +168,8 @@ void TransferEngine::save(const Job *j) {
     row.version = j->plan.version;
     row.partial = j->plan.partial;
     row.checkpoint = j->plan.checkpoint;
-    row.conflict = int(j->plan.conflict);
+    // What it may replace isn't kept, so after a restart it asks instead.
+    row.conflict = int(j->plan.expected ? ConflictChoice::Ask : j->plan.conflict);
     row.note = j->note;
     row.attempts = j->attempts;
     row.error = j->error.message;
@@ -256,6 +257,40 @@ void TransferEngine::add(const QString &source, const QString &sourceFolder, con
         j->plan.destPath = j->destPath;
         j->scanning = item.folder;
         j->size = item.folder ? -1 : item.size;
+        ++batch.items;
+        save(append(std::move(j)));
+    }
+    m_batches.insert(batch.id, batch);
+    emit summaryChanged();
+    schedule();
+}
+
+void TransferEngine::addCopies(const QString &source, const QString &sourceFolder, const QList<Copy> &copies, const QString &dest,
+                               const QString &destFolder) {
+    if (copies.isEmpty())
+        return;
+    Batch batch;
+    batch.id = newId();
+    batch.dest = dest;
+    batch.destFolder = destFolder;
+    batch.firstName = Paths::name(copies.first().path);
+    m_journal.saveBatch(batch.id, 0);
+    for (const Copy &copy : copies) {
+        auto j = std::make_unique<Job>();
+        j->id = newId();
+        j->batch = batch.id;
+        j->source = source;
+        j->sourcePath = Paths::join(sourceFolder, copy.path);
+        j->dest = dest;
+        j->destPath = Paths::join(destFolder, copy.path);
+        j->plan.id = j->id;
+        j->plan.sourcePath = j->sourcePath;
+        j->plan.destPath = j->destPath;
+        if (copy.replacing) {
+            j->plan.conflict = ConflictChoice::Replace;
+            j->plan.expected = copy.replacing;
+        }
+        j->size = copy.size;
         ++batch.items;
         save(append(std::move(j)));
     }

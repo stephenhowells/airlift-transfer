@@ -131,7 +131,7 @@ Capabilities S3FileSystem::capabilities() const {
     Capabilities capabilities;
     capabilities.flags = Capabilities::ResumeDownload | Capabilities::ResumeUpload | Capabilities::ServerSideCopy
                        | Capabilities::PresignedLink | Capabilities::AtomicWrite
-                       | Capabilities::SizeOnlyReads;
+                       | Capabilities::SizeOnlyReads | Capabilities::Md5;
     if (!m_server.publicUrl.isEmpty())
         capabilities.flags |= Capabilities::PublicLink;
     return capabilities;
@@ -415,6 +415,9 @@ FsError S3FileSystem::list(const QString &path, ListSink &sink, const CancelToke
                 if (rest.isEmpty() && size == 0)
                     continue;
                 FileEntry entry = entryOf(nameOf(rest), size, isoTime(node.value(u"LastModified")), FileEntry::File);
+                // As HEAD gives it, so what a listing saw can be checked
+                // against what is there later (a sync's replace and delete).
+                entry.version = node.value(u"ETag");
                 files.insert(entry.name);
                 entries.append(entry);
             } else if (node.name == QLatin1String("CommonPrefixes")) {
@@ -854,6 +857,20 @@ QByteArray S3FileSystem::md5Of(const QString &bucket, const HttpResponse &head) 
     if (!md5.match(QString::fromLatin1(etag)).hasMatch())
         return {};
     return QByteArray::fromHex(etag);
+}
+
+// Kept by S3 as the ETag where it is one (md5Of): a listing's ETag
+// can't say whether the object is encrypted with KMS, so this asks.
+FsError S3FileSystem::md5(const QString &path, QByteArray &md5, const CancelToken &token) {
+    md5.clear();
+    if (const FsError error = ensureConnected(token); error.failed())
+        return error;
+    const Where at = where(path);
+    const HttpResponse head = send(m_http, {"HEAD", at.bucket, at.key, {}, {}, {}}, token);
+    if (head.status != 200)
+        return failure(head, Op::Read, path);
+    md5 = md5Of(at.bucket, head);
+    return {};
 }
 
 FsError S3FileSystem::openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream, const CancelToken &token) {

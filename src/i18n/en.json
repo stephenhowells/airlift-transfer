@@ -49,6 +49,7 @@
   "%1 had a problem of its own. Airlift will try again.": "%1 had a problem of its own. Airlift will try again.",
   "%1 has a line break in its name, which FTP can't send.": "%1 has a line break in its name, which FTP can't send.",
   "%1 has no trash, so this can't be undone. Folders go with everything in them.": "%1 has no trash, so this can't be undone. Folders go with everything in them.",
+  "%1 in %2 couldn't be listed, so this sync deletes nothing.": "%1 in %2 couldn't be listed, so this sync deletes nothing.",
   "%1 is a folder here, so a file can't replace it.": "%1 is a folder here, so a file can't replace it.",
   "%1 is a folder.": "%1 is a folder.",
   "%1 is a link that leads back to itself.": "%1 is a link that leads back to itself.",
@@ -62,6 +63,7 @@
   "%1 is smaller than when it was started.": "%1 is smaller than when it was started.",
   "%1 isn't a file, so it can't be sent.": "%1 isn't a file, so it can't be sent.",
   "%1 isn't a folder.": "%1 isn't a folder.",
+  "%1 isn't connected. Open it again, then sync.": "%1 isn't connected. Open it again, then sync.",
   "%1 isn't on %2 any more.": "%1 isn't on %2 any more.",
   "%1 isn't there any more.": "%1 isn't there any more.",
   "%1 KB": "%1 KB",
@@ -70,6 +72,8 @@
     "one": "%1 of %Ln item",
     "other": "%1 of %Ln items"
   },
+  "%1 on %2": "%1 on %2",
+  "%1 on this computer": "%1 on this computer",
   "%1 refused the connection. Check the port, and that its SSH server is running.": "%1 refused the connection. Check the port, and that its SSH server is running.",
   "%1 refused the key %2. Check the user name, or choose another key.": "%1 refused the key %2. Check the user name, or choose another key.",
   "%1 refused the request.": "%1 refused the request.",
@@ -108,9 +112,17 @@
     "one": "%Ln item",
     "other": "%Ln items"
   },
+  "%Ln items changed after Airlift listed them, so they were kept.": {
+    "one": "%Ln item changed after Airlift listed it, so it was kept.",
+    "other": "%Ln items changed after Airlift listed them, so they were kept."
+  },
   "%Ln items didn't arrive at %1.": {
     "one": "%Ln item didn't arrive at %1.",
     "other": "%Ln items didn't arrive at %1."
+  },
+  "%Ln items inside": {
+    "one": "%Ln item inside",
+    "other": "%Ln items inside"
   },
   "%Ln min left": {
     "one": "%Ln min left",
@@ -156,7 +168,10 @@
   "1 hour": "1 hour",
   "7 days": "7 days",
   "A file couldn't be read. Try again.": "A file couldn't be read. Try again.",
+  "A file in %1": "A file in %1",
   "A file needs a name with something in it.": "A file needs a name with something in it.",
+  "A folder in %1": "A folder in %1",
+  "A link or special file in %1": "A link or special file in %1",
   "A name can't contain a slash.": "A name can't contain a slash.",
   "A name with a line break can't be sent over FTP.": "A name with a line break can't be sent over FTP.",
   "A save from a file you're editing is still on its way. If you quit, it stops; your edited copy stays in %1.": "A save from a file you're editing is still on its way. If you quit, it stops; your edited copy stays in %1.",
@@ -189,6 +204,7 @@
   "Already there": "Already there",
   "Amazon S3": "Amazon S3",
   "Amazon S3 or compatible": "Amazon S3 or compatible",
+  "An empty folder": "An empty folder",
   "An item named %1 is already there.": "An item named %1 is already there.",
   "Another %1 appeared on the server while this was being sent, so it was left alone. Send it again to keep both.": "Another %1 appeared on the server while this was being sent, so it was left alone. Send it again to keep both.",
   "Another item would have this name too.": "Another item would have this name too.",
@@ -203,12 +219,15 @@
   "As a number": "As a number",
   "Back and forward": "Back and forward",
   "Being sent": "Being sent",
+  "Both folders already match.": "Both folders already match.",
   "Bucket": "Bucket",
   "Bucket in the path (MinIO and most local services)": "Bucket in the path (MinIO and most local services)",
   "Can't reach %1. Check the address and your connection.": "Can't reach %1. Check the address and your connection.",
+  "Can't sync": "Can't sync",
   "Cancel": "Cancel",
   "Carry On": "Carry On",
   "Change": "Change",
+  "Changed": "Changed",
   "Checked by size only, not by checksum.": "Checked by size only, not by checksum.",
   "Choose": "Choose",
   "Choose a Key File": "Choose a Key File",
@@ -220,6 +239,11 @@
   "Clear the selection, then the filter": "Clear the selection, then the filter",
   "Close": "Close",
   "Cloudflare R2": "Cloudflare R2",
+  "Compare contents by checksum": "Compare contents by checksum",
+  "Comparing… %Ln items so far": {
+    "one": "Comparing… %Ln item so far",
+    "other": "Comparing… %Ln items so far"
+  },
   "Connecting to %1…": "Connecting to %1…",
   "Connecting…": "Connecting…",
   "Copied %Ln links.": {
@@ -253,10 +277,19 @@
     "one": "Delete %Ln item for good?",
     "other": "Delete %Ln items for good?"
   },
+  "Delete what's only in %1": "Delete what's only in %1",
   "Deleted %1.": "Deleted %1.",
+  "Deleted %Ln items from %1.": {
+    "one": "Deleted %Ln item from %1.",
+    "other": "Deleted %Ln items from %1."
+  },
   "Deleted %Ln items.": {
     "one": "Deleted %Ln item.",
     "other": "Deleted %Ln items."
+  },
+  "Deletes %Ln items.": {
+    "one": "Deletes %Ln item.",
+    "other": "Deletes %Ln items."
   },
   "Delete…": "Delete…",
   "Details": "Details",
@@ -307,9 +340,14 @@
   "Jurisdiction": "Jurisdiction",
   "Keep Both": "Keep Both",
   "Keep case": "Keep case",
+  "Keeps %Ln items only in %1.": {
+    "one": "Keeps %Ln item only in %1.",
+    "other": "Keeps %Ln items only in %1."
+  },
   "Key file": "Key file",
   "Keyboard Shortcuts": "Keyboard Shortcuts",
   "Kind": "Kind",
+  "Leave alone": "Leave alone",
   "Left out %Ln items whose names would reach outside the folder.": {
     "one": "Left out %Ln item whose names would reach outside the folder.",
     "other": "Left out %Ln items whose names would reach outside the folder."
@@ -338,13 +376,22 @@
   "Move to Trash…": "Move to Trash…",
   "Move Up": "Move Up",
   "Moved %1 to the trash.": "Moved %1 to the trash.",
+  "Moved %Ln items in %1 to the trash.": {
+    "one": "Moved %Ln item in %1 to the trash.",
+    "other": "Moved %Ln items in %1 to the trash."
+  },
   "Moved %Ln items to the trash.": {
     "one": "Moved %Ln item to the trash.",
     "other": "Moved %Ln items to the trash."
   },
+  "Moves %Ln items to the trash.": {
+    "one": "Moves %Ln item to the trash.",
+    "other": "Moves %Ln items to the trash."
+  },
   "Name": "Name",
   "Name in the sidebar": "Name in the sidebar",
   "Named %1, because an item named %2 appeared meanwhile.": "Named %1, because an item named %2 appeared meanwhile.",
+  "New": "New",
   "New folder": "New folder",
   "New Folder": "New Folder",
   "New Folder…": "New Folder…",
@@ -353,6 +400,7 @@
   "New server": "New server",
   "New Server": "New Server",
   "New Server…": "New Server…",
+  "Newer in %1": "Newer in %1",
   "Newer Only": "Newer Only",
   "No authority you trust vouches for its certificate, issued by %1.": "No authority you trust vouches for its certificate, issued by %1.",
   "No keyring is running, so Airlift will remember passwords only until it quits.": "No keyring is running, so Airlift will remember passwords only until it quits.",
@@ -360,12 +408,15 @@
   "None": "None",
   "Not encrypted: anyone on the network between you and the server can read your password and every file.": "Not encrypted: anyone on the network between you and the server can read your password and every file.",
   "Nothing here matches “%1”.": "Nothing here matches “%1”.",
+  "Nothing is ticked.": "Nothing is ticked.",
   "Nothing matches.": "Nothing matches.",
   "Nothing to send: everything was already at %1.": "Nothing to send: everything was already at %1.",
   "Number from": "Number from",
+  "One folder is inside the other, so they can't be synced. Choose two separate folders.": "One folder is inside the other, so they can't be synced. Choose two separate folders.",
   "One pane, two, or two with the sidebar": "One pane, two, or two with the sidebar",
   "Only hidden items here. Press . to show them.": "Only hidden items here. Press . to show them.",
   "Open": "Open",
+  "Open a folder in each pane to sync them.": "Open a folder in each pane to sync them.",
   "Open a folder in the other pane to send to.": "Open a folder in the other pane to send to.",
   "Open a folder in this pane to drop files into it.": "Open a folder in this pane to drop files into it.",
   "Open in the Other Pane": "Open in the Other Pane",
@@ -441,6 +492,10 @@
   "Select or unselect one": "Select or unselect one",
   "Send to the other pane": "Send to the other pane",
   "Send to the Other Pane": "Send to the Other Pane",
+  "Sends %Ln items.": {
+    "one": "Sends %Ln item.",
+    "other": "Sends %Ln items."
+  },
   "Sent %1 to %2.": "Sent %1 to %2.",
   "Sent %Ln items to %1.": {
     "one": "Sent %Ln item to %1.",
@@ -470,9 +525,14 @@
   "Start in": "Start in",
   "Starting…": "Starting…",
   "still counting": "still counting",
+  "Swap": "Swap",
   "Switch light and dark": "Switch light and dark",
   "Switch to Dark": "Switch to Dark",
   "Switch to Light": "Switch to Light",
+  "Sync": "Sync",
+  "Sync %1 to %2": "Sync %1 to %2",
+  "Sync Folders…": "Sync Folders…",
+  "Sync with the other pane; S again swaps the direction": "Sync with the other pane; S again swaps the direction",
   "That address has a line break in it, which FTP can't send.": "That address has a line break in it, which FTP can't send.",
   "That name is too long. Choose a shorter one.": "That name is too long. Choose a shorter one.",
   "That passphrase didn't unlock the key. Try again.": "That passphrase didn't unlock the key. Try again.",
@@ -513,6 +573,8 @@
   "There's no bucket named %1, or it's in another account.": "There's no bucket named %1, or it's in another account.",
   "There's nothing at %1 on %2. Check the path.": "There's nothing at %1 on %2. Check the path.",
   "There's nothing at %1. Check the path.": "There's nothing at %1. Check the path.",
+  "They're only in %1. %2 has no trash, so this can't be undone.": "They're only in %1. %2 has no trash, so this can't be undone.",
+  "They're only in %1. You can put them back later from the trash.": "They're only in %1. You can put them back later from the trash.",
   "This computer's clock is more than 15 minutes out. Set it to update automatically.": "This computer's clock is more than 15 minutes out. Set it to update automatically.",
   "This file is empty.": "This file is empty.",
   "This folder already has an item with this name.": "This folder already has an item with this name.",
@@ -537,6 +599,7 @@
   "Trust and Connect": "Trust and Connect",
   "Trusted certificate %1": "Trusted certificate %1",
   "Try Again": "Try Again",
+  "Try again": "Try again",
   "Trying again soon": "Trying again soon",
   "Type a path": "Type a path",
   "Type a port from 1 to 65535, or leave it empty for %1.": "Type a port from 1 to 65535, or leave it empty for %1.",

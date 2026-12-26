@@ -28,9 +28,10 @@ struct TransferPlan {
     QString partial;
     qint64 checkpoint = 0;
     ConflictChoice conflict = ConflictChoice::Ask;
-    // Replace only this version of what is at destPath (its size, modified
-    // time and, where the server has one, ETag), as edit on save last saw
-    // it; anything else there, or nothing, fails with FsError::Conflict.
+    // Replace only this version of what is at destPath (its type, size,
+    // and its ETag where the server has one, otherwise its modified time),
+    // as edit on save or a sync last saw it; anything else there, or
+    // nothing, fails with FsError::Conflict.
     std::optional<FileEntry> expected;
 };
 

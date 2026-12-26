@@ -36,6 +36,8 @@
 #include "fakes3.h"
 #include "fakeftp.h"
 #include "swipegesture.h"
+#include "sync.h"
+#include "synchelpers.h"
 #include "theme.h"
 #include "transfer.h"
 #include "translator.h"
@@ -47,6 +49,42 @@ bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
 }
+
+// One side of a sync, as a walk would give it.
+SyncTree treeOf(const QList<FileEntry> &entries) {
+    SyncTree tree;
+    for (const FileEntry &entry : entries)
+        tree.items.insert(entry.name, entry);
+    return tree;
+}
+
+// A file or folder of a sync tree, by its path.
+FileEntry syncEntry(const QString &path, qint64 size, qint64 modified, FileEntry::Type type = FileEntry::File, qint64 within = 0) {
+    FileEntry entry = fakeEntry(path, type, size, modified);
+    entry.modifiedWithin = within;
+    return entry;
+}
+
+// The local disk, but one folder's listing fails: at once, or after giving
+// half of what is in it, as a connection that drops partway does.
+struct FailingListing : LocalFileSystem {
+    QString folder;
+    bool partway = false;
+    FsError list(const QString &path, ListSink &sink, const CancelToken &token) override {
+        if (path != folder)
+            return LocalFileSystem::list(path, sink, token);
+        if (partway) {
+            struct All : ListSink {
+                FileEntries entries;
+                void add(const FileEntries &chunk) override { entries += chunk; }
+            } all;
+            LocalFileSystem::list(path, all, token);
+            std::sort(all.entries.begin(), all.entries.end(), [](const FileEntry &a, const FileEntry &b) { return a.name < b.name; });
+            sink.add(all.entries.mid(0, all.entries.size() / 2));
+        }
+        return FsError(FsError::Network, "The connection to a server dropped.");
+    }
+};
 
 // The window's item with this objectName. What a Repeater, ListView or Loader
 // makes isn't a QObject child of the window, so findChild never finds it; walk
@@ -1420,6 +1458,146 @@ private slots:
         // Every save reached the server, so the copy is gone.
         QVERIFY(!QFile::exists(copy));
         QVERIFY(!QFileInfo::exists(QFileInfo(copy).path()));
+    }
+
+    // The sync dialog from the keyboard: S lists every change, X unticks
+    // one, S swaps the direction and back, deleting is off until asked for
+    // and then confirmed with its count, and Enter sends what is ticked.
+    // A folder that can't be listed says so and leaves deleting off, and
+    // two folders one inside the other can't be synced.
+    void windowSyncsTwoFolders() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        const QString from = dir.filePath("Sync/site"), to = dir.filePath("Sync/backup");
+        const qint64 t = QDateTime::currentMSecsSinceEpoch() - 3600000;
+        QDir().mkpath(from + "/images");
+        QDir().mkpath(from + "/node_modules/left-pad");
+        QDir().mkpath(to);
+        QVERIFY(writeAt(from + "/index.html", "<h1>new</h1>", t + 60000));
+        QVERIFY(writeAt(to + "/index.html", "<h1>old</h1>", t));
+        QVERIFY(writeAt(from + "/images/logo.png", "png", t));
+        QVERIFY(writeAt(from + "/robots.txt", "robots", t));
+        QVERIFY(writeAt(from + "/node_modules/left-pad/index.js", "pad", t));
+        QVERIFY(writeAt(from + "/same.txt", "same", t));
+        QVERIFY(writeAt(to + "/same.txt", "same", t));
+        QVERIFY(writeAt(to + "/stale.txt", "stale", t));
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left(), *right = w.backend->right();
+        left->open(from);
+        right->open(to);
+        QTRY_VERIFY(left->settled() && right->settled());
+        SyncSession *sync = w.backend->sync();
+        auto *dialog = w.popup("syncDialog");
+
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QTRY_COMPARE(sync->phase(), int(SyncSession::Ready));
+        // A new list puts its first row current on a later turn
+        // (Qt.callLater); a real key press queues behind it, so let it run
+        // before pressing one.
+        QCoreApplication::processEvents();
+        const auto paths = [sync] {
+            QStringList all;
+            for (int row = 0; row < sync->rowCount(); ++row)
+                all << sync->data(sync->index(row), SyncSession::PathRole).toString()
+                           + (sync->data(sync->index(row), SyncSession::TickedRole).toBool() ? "" : " (unticked)");
+            return all;
+        };
+        QCOMPARE(paths(), QStringList({"images", "images/logo.png", "robots.txt", "index.html"}));
+        auto *summary = item(dialog->property("contentItem").value<QQuickItem *>(), "syncSummary");
+        QCOMPARE(summary->property("text").toString(), QString("Sends 4 items. Keeps 1 item only in backup."));
+        QCOMPARE(dialog->findChild<QObject *>("syncTitle")->property("text").toString(), QString("Sync site to backup"));
+
+        // J, J, X: robots.txt stays where it is.
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_X);
+        QCOMPARE(paths(), QStringList({"images", "images/logo.png", "robots.txt (unticked)", "index.html"}));
+        QCOMPARE(summary->property("text").toString(), QString("Sends 3 items. Keeps 1 item only in backup."));
+
+        // S the other way: backup's stale.txt is the new one, and site's
+        // newer index.html is listed but not ticked.
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_COMPARE(dialog->findChild<QObject *>("syncTitle")->property("text").toString(), QString("Sync backup to site"));
+        QTRY_COMPARE(sync->phase(), int(SyncSession::Ready));
+        QCOMPARE(paths(), QStringList({"stale.txt", "index.html (unticked)"}));
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_COMPARE(sync->phase(), int(SyncSession::Ready));
+        QTRY_COMPARE(paths(), QStringList({"images", "images/logo.png", "robots.txt", "index.html"}));
+        QCoreApplication::processEvents();
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_X);
+
+        // Deleting what's only in backup lists it, ticked.
+        auto *deleting = dialog->findChild<QObject *>("deleteExtras");
+        QVERIFY(deleting && deleting->property("enabled").toBool() && !deleting->property("checked").toBool());
+        sync->setDeleteExtras(true);
+        QTRY_COMPARE(paths(), QStringList({"images", "images/logo.png", "robots.txt", "index.html", "stale.txt"}));
+        QCOMPARE(summary->property("text").toString(), QString("Sends 4 items. Moves 1 item to the trash."));
+        QCoreApplication::processEvents();
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_X);
+        QCOMPARE(summary->property("text").toString(), QString("Sends 3 items. Moves 1 item to the trash."));
+
+        // Enter asks first, with the count; Escape keeps the list.
+        auto *confirm = w.popup("confirm");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(confirm->property("visible").toBool());
+        QCOMPARE(confirm->property("title").toString(), QString("Move 1 item to the trash?"));
+        QCOMPARE(confirm->property("message").toString(), QString("They're only in backup. You can put them back later from the trash."));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirm->property("visible").toBool());
+        QVERIFY(dialog->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(confirm->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(QFile::exists(to + "/images/logo.png"));
+        QTRY_VERIFY(!QFile::exists(to + "/stale.txt"));
+        QTRY_VERIFY(w.backend->transfers()->idle());
+        QFile index(to + "/index.html");
+        QVERIFY(index.open(QIODevice::ReadOnly));
+        QCOMPARE(index.readAll(), QByteArray("<h1>new</h1>"));
+        QVERIFY(!QFile::exists(to + "/robots.txt"));
+        QVERIFY(!QFile::exists(to + "/node_modules"));
+        QTRY_COMPARE(right->model()->rowCount(), 3);
+
+        // A folder that can't be listed: the rest is listed, and nothing
+        // is deleted.
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QDir().mkpath(from + "/locked");
+        QVERIFY(QFile::setPermissions(from + "/locked", QFileDevice::Permissions()));
+        QVERIFY(writeAt(to + "/extra.txt", "extra", t));
+        right->reload();
+        QTRY_COMPARE(right->model()->rowCount(), 4);
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QTRY_COMPARE(sync->phase(), int(SyncSession::Ready));
+        auto *warning = item(dialog->property("contentItem").value<QQuickItem *>(), "syncWarning");
+        QCOMPARE(warning->property("text").toString(), QString("locked in site couldn't be listed, so this sync deletes nothing."));
+        QVERIFY(warning->isVisible());
+        QVERIFY(!deleting->property("enabled").toBool());
+        sync->setDeleteExtras(true);
+        QTRY_COMPARE(sync->phase(), int(SyncSession::Ready));
+        QCOMPARE(paths(), QStringList({"locked", "robots.txt"}));
+        QCOMPARE(sync->deletions(), 0);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QVERIFY(QFile::setPermissions(from + "/locked", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        // One inside the other.
+        right->open(from + "/images");
+        QTRY_VERIFY(right->settled());
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_COMPARE(item(window->contentItem(), "toastText")->property("text").toString(),
+                     QString("One folder is inside the other, so they can't be synced. Choose two separate folders."));
+        QTest::qWait(200);
+        QVERIFY(!dialog->property("visible").toBool());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
     // Files dropped on a pane from another app are sent into its folder,
@@ -2969,6 +3147,330 @@ private slots:
         QVERIFY(!engine.active());
         letGo = true;
         QTRY_VERIFY(heard);
+    }
+
+    // How a sync tells files apart: by size, then by date allowing 2 s of
+    // rounding, or a coarse listing's minute; a file newer where it would
+    // go is listed but left unticked, unless that side can't keep the dates
+    // it is given.
+    void aSyncComparesBySizeAndDateAllowingForCoarseClocks() {
+        const qint64 t = 1700000000000;
+        const SyncTree from = treeOf({syncEntry("same.txt", 5, t), syncEntry("rounded.txt", 5, t + 1500),
+                                      syncEntry("later.txt", 5, t + 3000), syncEntry("bigger.txt", 6, t),
+                                      syncEntry("older.txt", 5, t - 3000), syncEntry("ftp.txt", 5, t + 50000),
+                                      syncEntry("ftp-later.txt", 5, t + 70000), syncEntry("new.txt", 1, t),
+                                      syncEntry("site", 0, t, FileEntry::Folder), syncEntry("site/index.html", 9, t)});
+        const SyncTree to = treeOf({syncEntry("same.txt", 5, t), syncEntry("rounded.txt", 5, t), syncEntry("later.txt", 5, t),
+                                    syncEntry("bigger.txt", 5, t + 60000), syncEntry("older.txt", 5, t),
+                                    syncEntry("ftp.txt", 5, t, FileEntry::File, 60000),
+                                    syncEntry("ftp-later.txt", 5, t, FileEntry::File, 60000), syncEntry("site", 0, t, FileEntry::Folder)});
+        QCOMPARE(describe(compareTrees(from, to, {})),
+                 QStringList({"New new.txt", "New site/index.html", "Changed bigger.txt, unticked", "Changed ftp-later.txt",
+                              "Changed later.txt", "Changed older.txt, unticked"}));
+        SyncOptions uploads;
+        uploads.destKeepsTimes = false;
+        QCOMPARE(describe(compareTrees(from, to, uploads)),
+                 QStringList({"New new.txt", "New site/index.html", "Changed bigger.txt", "Changed ftp-later.txt", "Changed later.txt"}));
+    }
+
+    // Extras are counted always but listed only when deleting them is on
+    // and both walks were whole; a folder goes as one item. A name that is a
+    // file on one side and a folder or link on the other is listed and left
+    // alone, with everything in it.
+    void aSyncListsExtrasOnlyWhenDeletingAndLeavesClashesAlone() {
+        const qint64 t = 1700000000000;
+        SyncTree from = treeOf({syncEntry("a.txt", 1, t), syncEntry("dir", 0, t, FileEntry::Folder), syncEntry("dir/x", 1, t),
+                                syncEntry("clash", 1, t)});
+        from.kept.insert("link", syncEntry("link", 0, t, FileEntry::Link));
+        SyncTree to = treeOf({syncEntry("a.txt", 1, t), syncEntry("dir", 0, t, FileEntry::Folder), syncEntry("dir/x", 1, t),
+                              syncEntry("dir/old.txt", 1, t), syncEntry("gone", 0, t, FileEntry::Folder), syncEntry("gone/1", 1, t),
+                              syncEntry("gone/2", 0, t, FileEntry::Folder), syncEntry("gone/2/3", 1, t),
+                              syncEntry("link", 0, t, FileEntry::Folder), syncEntry("link/y", 1, t),
+                              syncEntry("clash", 0, t, FileEntry::Folder), syncEntry("clash/z", 1, t)});
+        SyncPlan plan = compareTrees(from, to, {});
+        QCOMPARE(describe(plan), QStringList({"Clash clash, unticked", "Clash link, unticked"}));
+        QCOMPARE(plan.extras, 5);
+        QVERIFY(plan.mayDelete);
+        SyncOptions deleting;
+        deleting.deleteExtras = true;
+        QCOMPARE(describe(compareTrees(from, to, deleting)),
+                 QStringList({"Extra dir/old.txt", "Extra gone, 3 inside", "Clash clash, unticked", "Clash link, unticked"}));
+        to.complete = false;
+        plan = compareTrees(from, to, deleting);
+        QCOMPARE(describe(plan), QStringList({"Clash clash, unticked", "Clash link, unticked"}));
+        QCOMPARE(plan.extras, 5);
+        QVERIFY(!plan.mayDelete);
+    }
+
+    // Ignore rules match a name anywhere, a path from the synced folder
+    // when they hold a slash, and folders only when they end in one; the
+    // walk never goes into an ignored folder, on either side.
+    void aSyncIgnoresWhatItsRulesName() {
+        const IgnoreRules defaults;
+        QVERIFY(defaults.ignored(".git", true));
+        QVERIFY(!defaults.ignored(".git", false));
+        QVERIFY(defaults.ignored("site/node_modules", true));
+        QVERIFY(defaults.ignored("photos/.DS_Store", false));
+        QVERIFY(defaults.ignored(".notes.md.1a2b.airlift-part", false));
+        QVERIFY(!defaults.ignored("src/app.js", false));
+        const IgnoreRules custom(" build/, /dist , docs/*.pdf, *.log,, ");
+        QVERIFY(custom.ignored("build", true) && custom.ignored("a/build", true) && !custom.ignored("build", false));
+        QVERIFY(custom.ignored("dist", true) && custom.ignored("dist", false) && !custom.ignored("a/dist", true));
+        QVERIFY(custom.ignored("docs/guide.pdf", false) && !custom.ignored("docs/old/guide.pdf", false));
+        QVERIFY(custom.ignored("logs/today.log", false) && !custom.ignored("today.logs", false));
+        QVERIFY(!custom.ignored(".git", true));
+
+        QTemporaryDir dir;
+        for (const char *folder : {"site/node_modules/left-pad", "site/.git", "site/src"})
+            QDir(dir.path()).mkpath(folder);
+        write(dir.filePath("site/node_modules/left-pad/index.js"), "x");
+        write(dir.filePath("site/.DS_Store"), "x");
+        write(dir.filePath("site/src/app.js"), "x");
+        LocalFileSystem local;
+        SyncTree tree;
+        std::atomic<int> found{0};
+        QVERIFY(!walkTree(local, dir.filePath("site"), defaults, tree, found, CancelToken()).failed());
+        QStringList paths = tree.items.keys();
+        paths.sort();
+        QCOMPARE(paths, QStringList({"src", "src/app.js"}));
+        QCOMPARE(found.load(), 2);
+    }
+
+    // By checksum, files of the same size and date with different contents
+    // are changed, and the same contents with different dates are not.
+    void aSyncComparesContentsByChecksumWhereAsked() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("from");
+        QDir(dir.path()).mkpath("to");
+        const qint64 t = 1700000000000;
+        QVERIFY(writeAt(dir.filePath("from/edited.txt"), "aaaa", t));
+        QVERIFY(writeAt(dir.filePath("to/edited.txt"), "bbbb", t));
+        QVERIFY(writeAt(dir.filePath("from/touched.txt"), "same", t));
+        QVERIFY(writeAt(dir.filePath("to/touched.txt"), "same", t + 60000));
+        LocalFileSystem local;
+        SyncTree from, to;
+        std::atomic<int> count{0};
+        QVERIFY(!walkTree(local, dir.filePath("from"), IgnoreRules(), from, count, CancelToken()).failed());
+        QVERIFY(!walkTree(local, dir.filePath("to"), IgnoreRules(), to, count, CancelToken()).failed());
+        QCOMPARE(describe(compareTrees(from, to, {})), QStringList({"Changed touched.txt, unticked"}));
+        QStringList wanted = sumsWanted(from, to);
+        wanted.sort();
+        QCOMPARE(wanted, QStringList({"edited.txt", "touched.txt"}));
+        SyncSums fromSums, toSums;
+        QVERIFY(!sumsOf(local, dir.filePath("from"), wanted, fromSums, count, CancelToken()).failed());
+        QVERIFY(!sumsOf(local, dir.filePath("to"), wanted, toSums, count, CancelToken()).failed());
+        QCOMPARE(fromSums.value("edited.txt"), QCryptographicHash::hash("aaaa", QCryptographicHash::Md5));
+        SyncOptions sums;
+        sums.checksums = true;
+        QCOMPARE(describe(compareTrees(from, to, sums, fromSums, toSums)), QStringList({"Changed edited.txt"}));
+    }
+
+    // The phase 7 gate: a listing that fails, at once or partway, on either
+    // side and in any folder, deletes nothing, even with deleting extras on
+    // and an extra ticked by hand. With every listing whole, the same sync
+    // does delete, so a deletion would have been seen.
+    void aFailedOrPartialListingNeverDeletes() {
+        QTemporaryDir dir;
+        const QString from = dir.filePath("from"), to = dir.filePath("to");
+        const qint64 t = 1700000000000;
+        const QStringList shared{"", "a", "a/b", "c"};
+        QStringList sourceFolders, destFolders;
+        for (const QString &folder : shared) {
+            const QString here = folder.isEmpty() ? from : from + "/" + folder, there = folder.isEmpty() ? to : to + "/" + folder;
+            QDir().mkpath(here);
+            QDir().mkpath(there + "/extra-folder/inner");
+            QVERIFY(writeAt(here + "/keep.txt", "same", t));
+            QVERIFY(writeAt(there + "/keep.txt", "same", t));
+            QVERIFY(writeAt(here + "/new.txt", "new", t));
+            QVERIFY(writeAt(there + "/extra.txt", "extra", t));
+            QVERIFY(writeAt(there + "/extra-folder/inner/deep.txt", "deep", t));
+            sourceFolders << here;
+            destFolders << there << there + "/extra-folder" << there + "/extra-folder/inner";
+        }
+        const auto snapshot = [&] {
+            QStringList all;
+            QDirIterator it(to, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden, QDirIterator::Subdirectories);
+            while (it.hasNext())
+                all << it.next();
+            all.sort();
+            return all;
+        };
+        const QStringList before = snapshot();
+        // Five in each folder, and the folders a, a/b and c.
+        QCOMPARE(before.size(), 4 * 5 + 3);
+        struct Case {
+            bool sourceSide;
+            QString folder;
+            bool partway;
+        };
+        QList<Case> cases;
+        for (const bool partway : {false, true}) {
+            for (const QString &folder : std::as_const(sourceFolders))
+                cases << Case{true, folder, partway};
+            for (const QString &folder : std::as_const(destFolders))
+                cases << Case{false, folder, partway};
+        }
+        int compared = 0;
+        for (const Case &failing : std::as_const(cases)) {
+            const QString what = QString("%1 %2%3").arg(failing.sourceSide ? "source" : "destination", failing.folder,
+                                                         failing.partway ? " partway" : "");
+            FailingListing source, dest;
+            (failing.sourceSide ? source : dest).folder = failing.folder;
+            (failing.sourceSide ? source : dest).partway = failing.partway;
+            SyncTree a, b;
+            std::atomic<int> found{0};
+            const FsError walkedA = walkTree(source, from, IgnoreRules(), a, found, CancelToken());
+            const FsError walkedB = walkTree(dest, to, IgnoreRules(), b, found, CancelToken());
+            if (!walkedA.failed() && !walkedB.failed()) {
+                ++compared;
+                SyncOptions deleting;
+                deleting.deleteExtras = true;
+                SyncPlan plan = compareTrees(a, b, deleting);
+                QVERIFY2(!plan.mayDelete, qPrintable(what));
+                for (const SyncItem &item : std::as_const(plan.items))
+                    QVERIFY2(item.kind != SyncItem::Extra, qPrintable(what + ": " + item.path));
+                SyncItem forced;
+                forced.kind = SyncItem::Extra;
+                forced.path = "extra.txt";
+                forced.to = b.items.value("extra.txt");
+                plan.items << forced;
+                const SyncPrepared prepared = prepareDestination(dest, to, plan, CancelToken());
+                QVERIFY2(!prepared.error.failed(), qPrintable(what + ": " + prepared.error.message));
+                QCOMPARE(prepared.removed, 0);
+            } else {
+                // Only the top folder failing ends a walk.
+                QVERIFY2(failing.folder == from || failing.folder == to, qPrintable(what));
+            }
+            const QStringList after = snapshot();
+            for (const QString &path : before)
+                QVERIFY2(after.contains(path), qPrintable(what + ": " + path + " is gone"));
+        }
+        QCOMPARE(compared, cases.size() - 4);
+
+        // Whole, the same sync deletes every extra.
+        LocalFileSystem local;
+        SyncTree a, b;
+        std::atomic<int> found{0};
+        QVERIFY(!walkTree(local, from, IgnoreRules(), a, found, CancelToken()).failed());
+        QVERIFY(!walkTree(local, to, IgnoreRules(), b, found, CancelToken()).failed());
+        SyncOptions deleting;
+        deleting.deleteExtras = true;
+        const SyncPlan plan = compareTrees(a, b, deleting);
+        QVERIFY(plan.mayDelete);
+        QCOMPARE(plan.extras, 16);
+        const SyncPrepared prepared = prepareDestination(local, to, plan, CancelToken());
+        QVERIFY2(!prepared.error.failed(), qPrintable(prepared.error.message));
+        QCOMPARE(prepared.removed, 16);
+        QVERIFY(!QFile::exists(to + "/a/b/extra.txt"));
+        QVERIFY(!QFile::exists(to + "/c/extra-folder"));
+        QVERIFY(QFile::exists(to + "/a/keep.txt"));
+    }
+
+    // A sync sends what it listed and ticked, through the transfer engine:
+    // new folders are made first, a changed file replaces only the version
+    // listed, and an extra goes only while it is as listed.
+    void aSyncSendsOnlyWhatWasListedAndTicked() {
+        QTemporaryDir dir;
+        const QString from = dir.filePath("from"), to = dir.filePath("to");
+        const qint64 t = 1700000000000;
+        QDir().mkpath(from + "/photos/2026");
+        QDir().mkpath(to + "/old-photos");
+        QVERIFY(writeAt(from + "/photos/2026/a.jpg", "jpeg", t));
+        QVERIFY(writeAt(from + "/notes.md", "new notes", t + 60000));
+        QVERIFY(writeAt(to + "/notes.md", "old notes", t));
+        QVERIFY(writeAt(from + "/todo.md", "my todo", t + 60000));
+        QVERIFY(writeAt(to + "/todo.md", "old todo", t));
+        QVERIFY(writeAt(from + "/same.txt", "same", t));
+        QVERIFY(writeAt(to + "/same.txt", "same", t));
+        QVERIFY(writeAt(to + "/stale.txt", "stale", t));
+        QVERIFY(writeAt(to + "/touched.txt", "touched", t));
+        QVERIFY(writeAt(to + "/old-photos/b.jpg", "jpeg", t));
+        LocalFileSystem local;
+        SyncTree a, b;
+        std::atomic<int> found{0};
+        QVERIFY(!walkTree(local, from, IgnoreRules(), a, found, CancelToken()).failed());
+        QVERIFY(!walkTree(local, to, IgnoreRules(), b, found, CancelToken()).failed());
+        SyncOptions deleting;
+        deleting.deleteExtras = true;
+        SyncPlan plan = compareTrees(a, b, deleting);
+        QCOMPARE(describe(plan), QStringList({"New photos", "New photos/2026", "New photos/2026/a.jpg", "Changed notes.md",
+                                              "Changed todo.md", "Extra old-photos, 1 inside", "Extra stale.txt", "Extra touched.txt"}));
+        for (SyncItem &item : plan.items)
+            if (item.path == "old-photos")
+                item.ticked = false;
+        // Changed by someone else after the listing: kept.
+        QVERIFY(writeAt(to + "/touched.txt", "touched again", t + 5000));
+        QVERIFY(writeAt(to + "/todo.md", "their todo", t + 120000));
+        const SyncPrepared prepared = prepareDestination(local, to, plan, CancelToken());
+        QVERIFY2(!prepared.error.failed(), qPrintable(prepared.error.message));
+        QCOMPARE(prepared.removed, 1);
+        QCOMPARE(prepared.changed, QStringList{"touched.txt"});
+        QVERIFY(QFileInfo(to + "/photos/2026").isDir());
+        QVERIFY(!QFile::exists(to + "/stale.txt"));
+        QVERIFY(QFile::exists(to + "/old-photos/b.jpg"));
+
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"));
+        QTRY_VERIFY(engine->idle());
+        QList<TransferEngine::Copy> copies;
+        for (const SyncItem &item : std::as_const(plan.items)) {
+            if (item.folder || !item.ticked || (item.kind != SyncItem::New && item.kind != SyncItem::Changed))
+                continue;
+            TransferEngine::Copy copy;
+            copy.path = item.path;
+            copy.size = item.from.size;
+            if (item.kind == SyncItem::Changed)
+                copy.replacing = item.to;
+            copies << copy;
+        }
+        engine->addCopies("", from, copies, "", to);
+        QTRY_VERIFY(engine->idle());
+        const auto read = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray("(missing)");
+        };
+        QCOMPARE(read(to + "/photos/2026/a.jpg"), QByteArray("jpeg"));
+        QCOMPARE(read(to + "/notes.md"), QByteArray("new notes"));
+        // Their newer todo stays, and the row says why.
+        QCOMPARE(read(to + "/todo.md"), QByteArray("their todo"));
+        QCOMPARE(engine->rowCount(), 1);
+        QCOMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Failed));
+        QCOMPARE(engine->data(engine->index(0), TransferEngine::ErrorRole).toString(), QString("todo.md changed since Airlift last read it."));
+    }
+
+    // A sync's file that replaces another comes back after a restart asking
+    // first: what it may replace isn't journaled, so it never replaces a
+    // file that changed while Airlift was closed.
+    void aSyncsReplacingFileAsksAfterARestart() {
+        QTemporaryDir dir;
+        const QString from = dir.filePath("from"), to = dir.filePath("to");
+        QDir().mkpath(from);
+        QDir().mkpath(to);
+        QVERIFY(write(from + "/notes.md", "ours"));
+        QVERIFY(write(to + "/notes.md", "old"));
+        const QString journal = dir.filePath("state/journal.sqlite3");
+        {
+            auto engine = localEngine(journal);
+            QTRY_VERIFY(engine->idle());
+            TransferEngine *queue = engine.get();
+            QObject::connect(queue, &QAbstractItemModel::rowsInserted, queue,
+                             [queue](const QModelIndex &, int first, int) { queue->pause(first); });
+            LocalFileSystem local;
+            FileEntry listed;
+            QVERIFY(!local.stat(to + "/notes.md", listed, CancelToken()).failed());
+            TransferEngine::Copy copy;
+            copy.path = "notes.md";
+            copy.size = 4;
+            copy.replacing = listed;
+            engine->addCopies("", from, {copy}, "", to);
+            QCOMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused));
+        }
+        auto engine = localEngine(journal);
+        QTRY_COMPARE(engine->rowCount(), 1);
+        engine->resume(0);
+        QTRY_VERIFY(!engine->question().isEmpty());
+        QFile old(to + "/notes.md");
+        QVERIFY(old.open(QIODevice::ReadOnly));
+        QCOMPARE(old.readAll(), QByteArray("old"));
     }
 
     // One file that can't be read doesn't hold up its folder: the folder

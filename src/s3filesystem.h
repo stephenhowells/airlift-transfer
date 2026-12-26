@@ -47,6 +47,7 @@ public:
     FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream, const CancelToken &token) override;
     FsError openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) override;
     FsError link(const QString &path, qint64 seconds, QString &url, const CancelToken &token) override;
+    FsError md5(const QString &path, QByteArray &md5, const CancelToken &token) override;
     FsError count(const QString &path, qint64 &items, const CancelToken &token) override;
     FsError connect(const CancelToken &token) override;
     QString home() const override { return m_home; }

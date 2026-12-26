@@ -333,6 +333,41 @@ videos() {
     truncate -s 2100M "$1/Videos/drone-flyover.mp4"
     touch -d '2026-12-20 16:40' "$1/Videos/"*
 }
+# Sync: a site and an older backup of it, with a long name, a non-Latin
+# one, a file newer in the backup, extras there, and folders the default
+# rules leave alone.
+site_sync() {
+    local site="$1/Projects/website" backup="$1/Backup/website"
+    mkdir -p "$site/css" "$site/images/2026" "$site/docs" "$site/node_modules/left-pad" "$site/.git" \
+        "$backup/drafts/2025" "$backup/images"
+    printf '<h1>Airlift</h1>\n<p>New copy</p>\n' > "$site/index.html"
+    printf '<h1>Airlift</h1>\n' > "$backup/index.html"
+    printf 'About us, revised by hand.\n' > "$backup/about.html"
+    printf 'About us.\n' > "$site/about.html"
+    head -c 18400 /dev/zero > "$site/css/site.css"
+    head -c 2480000 /dev/zero > "$site/images/2026/lisbon-tram-at-dusk-near-the-miradouro-de-santa-luzia.jpg"
+    head -c 6200 /dev/zero > "$site/docs/日本語のメモ.md"
+    head -c 3100 /dev/zero > "$site/README.md"
+    cp "$site/README.md" "$backup/README.md"
+    head -c 92000 /dev/zero > "$backup/images/old-banner.png"
+    for draft in launch pricing roadmap; do printf 'draft\n' > "$backup/drafts/2025/$draft.md"; done
+    printf 'x\n' > "$site/node_modules/left-pad/index.js"
+    touch -d '2026-12-20 10:00' "$backup/index.html" "$site/about.html" "$site/README.md" "$backup/README.md"
+    touch -d '2026-12-24 18:30' "$site/index.html" "$backup/about.html"
+}
+site_sync_locked() {
+    site_sync "$1"
+    mkdir -p "$1/Projects/website/private"
+    chmod 000 "$1/Projects/website/private"
+}
+site_sync_tokyo() {
+    site_sync "$1"
+    tokyo_night "$1"
+}
+site_sync_large() {
+    site_sync "$1"
+    large_text "$1"
+}
 conflict() {
     head -c 2210 /dev/zero > "$1/Documents/notes.md"
     touch -d '2026-12-25 09:05' "$1/Documents/notes.md"
@@ -438,3 +473,12 @@ shot preview-tile 640x460 "J Space" Projects/airlift/src Downloads photos
 shot batch-rename 1280x800 "Ctrl+A F2 I M G Tab L i s b o n" Pictures/Lisbon Downloads photos
 shot batch-rename-clash 1280x800 "Ctrl+A F2 I M G Tab L i s b o n" Pictures/Lisbon Downloads photos_clash
 shot batch-rename-tile 640x460 "Ctrl+A F2 I M G Tab L i s b o n Tab Tab Tab 1" Pictures/Lisbon Downloads photos
+shot sync 1280x800 "S" Projects/website Backup/website site_sync
+shot sync-light 1280x800 "D S" Projects/website Backup/website site_sync
+shot sync-delete 1280x800 "S Tab Space" Projects/website Backup/website site_sync
+shot sync-confirm 1280x800 "S Tab Space Return" Projects/website Backup/website site_sync
+shot sync-swapped 1280x800 "S S" Projects/website Backup/website site_sync
+shot sync-warning 1280x800 "S" Projects/website Backup/website site_sync_locked
+shot sync-tile 640x460 "S" Projects/website Backup/website site_sync
+shot sync-large-text 1280x800 "S" Projects/website Backup/website site_sync_large
+shot sync-tokyo-night 1280x800 "S J J" Projects/website Backup/website site_sync_tokyo

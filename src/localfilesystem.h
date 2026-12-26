@@ -20,6 +20,7 @@ public:
     FsError remove(const QStringList &paths, const CancelToken &token) override;
     FsError setPermissions(const QString &path, quint32 mode, const CancelToken &token) override;
     FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream, const CancelToken &token) override;
+    FsError md5(const QString &path, QByteArray &md5, const CancelToken &token) override;
     FsError openWrite(const WriteOptions &options, std::unique_ptr<WriteStream> &stream, const CancelToken &token) override;
     FsError connect(const CancelToken &) override { return {}; }
     QString home() const override { return {}; }

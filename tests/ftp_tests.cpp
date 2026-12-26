@@ -3,6 +3,7 @@
 
 #include "connection.h"
 #include "fakeftp.h"
+#include "synchelpers.h"
 #include "ftpfilesystem.h"
 #include "ftplisting.h"
 #include "localfilesystem.h"
@@ -696,6 +697,51 @@ private slots:
     // time kept, and both carrying on from a checkpoint: a download asks
     // for the rest with REST, an upload writes from the checkpoint with
     // REST then STOR, over whatever followed it.
+    // A sync to an FTP server sends what's new and changed, deletes what
+    // is only there, and leaves nothing for a second comparison to find:
+    // with MLSD's seconds, and with a Unix LIST that shows only minutes,
+    // which the comparison allows for.
+    void aSyncToAnFtpServerLeavesNothingToDo() {
+        for (const char *listing : {"mlsd", "unix"}) {
+            QTemporaryDir dir;
+            const QString home = makeRoot(dir) + "/home/ana";
+            const QString here = dir.filePath("site"), there = home + "/www";
+            const qint64 t = QDateTime::currentMSecsSinceEpoch() - 3600000;
+            QDir().mkpath(here + "/images");
+            QDir().mkpath(there + "/old/drafts");
+            QVERIFY(writeAt(here + "/index.html", "<h1>new</h1>", t + 120000));
+            QVERIFY(writeAt(there + "/index.html", "<h1>old</h1>", t));
+            QVERIFY(writeAt(here + "/images/logo.png", "png", t));
+            QVERIFY(writeAt(here + "/same.txt", "same", t + 25000));
+            QVERIFY(writeAt(there + "/same.txt", "same", t + 25000));
+            QVERIFY(writeAt(there + "/stale.txt", "stale", t));
+            QVERIFY(writeAt(there + "/old/drafts/a.md", "draft", t));
+            FakeFtp fake(config(dir.filePath("root"), "explicit", {{"listing", listing}}), script());
+            MemorySecretStore secrets;
+            Asker asker;
+            asker.accept();
+            Server s = server(fake);
+            secrets.store(s.passwordAccount(), "test", "s3cret");
+            auto connection = open(s, asker, secrets);
+            SyncRound round;
+            QVERIFY(!call(*connection, [&](FileSystem &remote, const CancelToken &) {
+                        round = syncRound(remote, here, "/home/ana/www");
+                        return round.error;
+                    }).failed());
+            QVERIFY2(!round.error.failed(), qPrintable(QString(listing) + ": " + round.error.message));
+            QCOMPARE(round.first, QStringList({"New images", "New images/logo.png", "Changed index.html", "Extra old, 2 inside",
+                                               "Extra stale.txt"}));
+            QVERIFY2(!round.prepared.error.failed(), qPrintable(round.prepared.error.message + " " + round.prepared.error.detail));
+            QVERIFY2(round.prepared.changed.isEmpty(), qPrintable(round.prepared.changed.join(' ')));
+            QCOMPARE(round.prepared.removed, 4);
+            QVERIFY2(round.failures.isEmpty(), qPrintable(QString(listing) + ": " + round.failures.join('\n')));
+            QVERIFY2(round.second.isEmpty(), qPrintable(QString(listing) + ": " + round.second.join('\n')));
+            QCOMPARE(readFile(there + "/index.html"), QByteArray("<h1>new</h1>"));
+            QVERIFY(QFile::exists(there + "/images/logo.png"));
+            QVERIFY(!QFile::exists(there + "/old") && !QFile::exists(there + "/stale.txt"));
+        }
+    }
+
     void sendsFilesBothWaysAndCarriesOn() {
         QTemporaryDir dir;
         const QString home = makeRoot(dir) + "/home/ana";

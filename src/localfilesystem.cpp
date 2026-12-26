@@ -1,5 +1,6 @@
 #include "localfilesystem.h"
 
+#include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -133,7 +134,7 @@ Capabilities LocalFileSystem::capabilities() const {
     return {Capabilities::AtomicRename | Capabilities::Permissions | Capabilities::Symlinks
             | Capabilities::SetModifiedTime | Capabilities::ResumeDownload | Capabilities::ResumeUpload
             | Capabilities::Trash | Capabilities::RealFolders | Capabilities::CheapFolderRename
-            | Capabilities::AtomicWrite};
+            | Capabilities::AtomicWrite | Capabilities::Md5};
 }
 
 FsError LocalFileSystem::checkName(const QString &name) {
@@ -453,6 +454,27 @@ FsError LocalFileSystem::openRead(const QString &path, qint64 offset, std::uniqu
         return errnoError(error, int(Op::Read), path);
     }
     stream = std::make_unique<LocalReadStream>(fd);
+    return {};
+}
+
+// Read through once, stopping between chunks when cancelled.
+FsError LocalFileSystem::md5(const QString &path, QByteArray &md5, const CancelToken &token) {
+    md5.clear();
+    std::unique_ptr<ReadStream> stream;
+    if (const FsError error = openRead(path, 0, stream, token); error.failed())
+        return error;
+    QCryptographicHash hash(QCryptographicHash::Md5);
+    QByteArray buffer(1 << 20, Qt::Uninitialized);
+    for (;;) {
+        FsError error;
+        const qint64 got = stream->read(buffer.data(), buffer.size(), error, token);
+        if (got < 0)
+            return error;
+        if (got == 0)
+            break;
+        hash.addData(QByteArrayView(buffer.constData(), got));
+    }
+    md5 = hash.result();
     return {};
 }
 

@@ -13,6 +13,10 @@ struct FileEntry {
     qint64 size = 0;
     // Milliseconds since the epoch; 0 when the file system doesn't say.
     qint64 modified = 0;
+    // How far `modified` may be from the true time, beyond a second's
+    // rounding: an FTP listing that shows minutes is good to 60 s, one that
+    // shows only the date to a day. Sync allows for it.
+    qint64 modifiedWithin = 0;
     // Permission bits (07777); 0 when the file system has none.
     quint32 mode = 0;
     Type type = File;
