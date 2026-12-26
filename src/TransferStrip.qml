@@ -171,12 +171,15 @@ Item {
                 }
                 if (s.counting)
                     return qsTr("Counting what to send…")
+                // "Press P" only while the list is closed: P opens it.
                 if (strip.recent !== "")
-                    return strip.recent
+                    return strip.recentFailed && !strip.open ? strip.recent + " " + qsTr("Press P to see why.") : strip.recent
                 if (s.failed > 0 && s.waiting === 0)
-                    return qsTr("%Ln transfers failed. Press P to see why.", "", s.failed)
+                    return strip.open ? qsTr("%Ln transfers failed.", "", s.failed)
+                                      : qsTr("%Ln transfers failed. Press P to see why.", "", s.failed)
                 if (s.paused > 0 && s.waiting === 0)
-                    return qsTr("%Ln transfers paused. Press P to carry on.", "", s.paused)
+                    return strip.open ? qsTr("%Ln transfers paused.", "", s.paused)
+                                      : qsTr("%Ln transfers paused. Press P to carry on.", "", s.paused)
                 if (s.asking > 0 && s.asking === s.waiting)
                     return qsTr("Waiting for your answer.")
                 if (s.waiting > 0)
@@ -260,6 +263,8 @@ Item {
             model: strip.engine
             boundsBehavior: Flickable.StopAtBounds
             highlightFollowsCurrentItem: false
+            // J and K move the keyboard past the edge: the list follows.
+            onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             Keys.onPressed: (event) => { event.accepted = strip.act(event.key, event.modifiers) }
 

@@ -34,6 +34,8 @@ public:
         QList<Field> fields;
         // Offer to keep what is typed in the keyring.
         bool offerRemember = false;
+        // The button's word, when it isn't Sign In.
+        QString action;
     };
     struct Answer {
         bool accepted = false;

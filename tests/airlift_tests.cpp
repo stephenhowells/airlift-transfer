@@ -48,6 +48,16 @@ bool write(const QString &path, const QByteArray &contents) {
 // The window's item with this objectName. What a Repeater, ListView or Loader
 // makes isn't a QObject child of the window, so findChild never finds it; walk
 // the items instead. Popups aren't items: find those with findChild.
+// WCAG's contrast ratio between two colours.
+double contrastOf(const QColor &a, const QColor &b) {
+    const auto luminance = [](const QColor &c) {
+        const auto f = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
+        return .2126 * f(c.redF()) + .7152 * f(c.greenF()) + .0722 * f(c.blueF());
+    };
+    const double x = luminance(a), y = luminance(b);
+    return (std::max(x, y) + .05) / (std::min(x, y) + .05);
+}
+
 QQuickItem *item(QQuickItem *from, const QString &name) {
     for (auto *child : from->childItems()) {
         if (child->objectName() == name)
@@ -966,6 +976,22 @@ private slots:
         auto *picker = w.popup("picker");
         QTRY_VERIFY(picker->property("visible").toBool());
         typeText(window, "down");
+        // The highlighted row's text reads on the highlight, its quieter
+        // detail and icon too.
+        auto *list = picker->findChild<QQuickItem *>("pickerList");
+        QTRY_VERIFY(list->property("currentItem").value<QQuickItem *>());
+        QTest::qWait(150);
+        std::function<void(QQuickItem *)> measure = [&](QQuickItem *it) {
+            if (it->isVisible() && (it->inherits("QQuickText") || QByteArray(it->metaObject()->className()).startsWith("LineIcon"))) {
+                const double needed = it->inherits("QQuickText") ? 4.5 : 3;
+                const QColor color = it->property("color").value<QColor>();
+                QVERIFY2(contrastOf(color, w.theme.selection()) >= needed - 0.01,
+                         qPrintable(color.name() + " on " + w.theme.selection().name()));
+            }
+            for (QQuickItem *child : it->childItems())
+                measure(child);
+        };
+        measure(list->property("currentItem").value<QQuickItem *>());
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_COMPARE(left->path(), dir.filePath("Downloads"));
         QTRY_VERIFY(!picker->property("visible").toBool());
@@ -979,6 +1005,156 @@ private slots:
         const QString config = dir.filePath(".config/airlift-transfer/config.json");
         QCOMPARE(QFile::permissions(config), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadUser | QFileDevice::WriteUser);
         QCOMPARE(QFile::permissions(QFileInfo(config).absolutePath()) & 0x0077, QFileDevice::Permissions());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Two taken names in one send are asked about one after the other: the
+    // second question shows though it comes while the first's dialog is
+    // closing.
+    void eachTakenNameIsAskedAbout() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        write(dir.filePath("Code/site/one.txt"), "new one\n");
+        write(dir.filePath("Code/site/two.txt"), "new two\n");
+        write(dir.filePath("Downloads/one.txt"), "old\n");
+        write(dir.filePath("Downloads/two.txt"), "old\n");
+        Window w(dir);
+        QVERIFY(w.window);
+        Pane *left = w.backend->left(), *right = w.backend->right();
+        left->open(dir.filePath("Code/site"));
+        right->open(dir.filePath("Downloads"));
+        QTRY_VERIFY(left->model()->find("two.txt") >= 0);
+        QTRY_VERIFY(right->model()->find("two.txt") >= 0);
+        left->setCurrentIndex(left->model()->find("one.txt"));
+        QTest::keyClick(w.window, Qt::Key_X);
+        left->setCurrentIndex(left->model()->find("two.txt"));
+        QTest::keyClick(w.window, Qt::Key_X);
+        QTest::keyClick(w.window, Qt::Key_T);
+        auto *conflict = w.popup("conflict");
+        QTRY_VERIFY(conflict->property("opened").toBool());
+        const QString first = conflict->property("title").toString();
+        conflict->findChild<QQuickItem *>("conflictKeepBoth")->forceActiveFocus();
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_VERIFY(conflict->property("title").toString() != first);
+        QTRY_VERIFY(conflict->property("opened").toBool());
+        QTest::qWait(400);
+        QVERIFY(conflict->property("opened").toBool());
+        conflict->findChild<QQuickItem *>("conflictKeepBoth")->forceActiveFocus();
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_VERIFY(QFile::exists(dir.filePath("Downloads/one (2).txt")) && QFile::exists(dir.filePath("Downloads/two (2).txt")));
+        QTRY_VERIFY(!conflict->property("visible").toBool());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // The transfer list follows J and K past its edge.
+    void theTransferListFollowsTheKeyboard() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        {
+            // Thirty paused transfers, as a quit leaves them.
+            Journal journal(dir.filePath(".local/state/airlift-transfer/journal.sqlite3"));
+            for (int i = 0; i < 30; ++i) {
+                JournalRow row;
+                row.id = QString("job%1").arg(i);
+                row.batch = "batch";
+                row.position = i;
+                row.sourcePath = dir.filePath(QString("Outbox/file%1.bin").arg(i));
+                row.destPath = dir.filePath(QString("Downloads/file%1.bin").arg(i));
+                // The first failed, the rest paused.
+                row.state = i == 0 ? TransferEngine::Failed : TransferEngine::Paused;
+                row.error = "Airlift couldn't read file0.bin.";
+                row.size = 1000;
+                journal.save(row);
+            }
+            journal.flush();
+        }
+        Window w(dir);
+        QVERIFY(w.window);
+        QTRY_COMPARE(w.backend->transfers()->rowCount(), 30);
+        QTest::keyClick(w.window, Qt::Key_P);
+        auto *list = item(w.window->contentItem(), "transferList");
+        QTRY_VERIFY(list->isVisible() && list->hasActiveFocus());
+        for (int i = 0; i < 29; ++i)
+            QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 29);
+        auto *current = list->property("currentItem").value<QQuickItem *>();
+        QVERIFY(current);
+        const auto shown = [&] {
+            const QRectF r = current->mapRectToItem(list, QRectF(0, 0, current->width(), current->height()));
+            return r.top() >= -0.5 && r.bottom() <= list->height() + 0.5;
+        };
+        QTRY_VERIFY(shown());
+        for (int i = 0; i < 29; ++i)
+            QTest::keyClick(w.window, Qt::Key_K);
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 0);
+        current = list->property("currentItem").value<QQuickItem *>();
+        QTRY_VERIFY(shown());
+
+        // A failed one's menu offers Try Again, not Carry On as well.
+        QTest::keyClick(w.window, Qt::Key_Menu);
+        auto *menu = w.popup("transferMenu");
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(!menu->findChild<QQuickItem *>("transferPause")->isVisible());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // A local folder's name in the pane's title shows its control
+    // characters, as everywhere else, rather than breaking the line.
+    void aFolderTitleShowsItsControlCharacters() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        const QString name = "two\nlines";
+        QVERIFY(QDir(dir.path()).mkpath(name));
+        Window w(dir);
+        QVERIFY(w.window);
+        w.backend->left()->open(dir.filePath(name));
+        QTRY_COMPARE(w.backend->left()->title(), FileEntry::visibleName(name));
+        QVERIFY(!w.backend->left()->title().contains('\n'));
+    }
+
+    // Info gives a file of 2 GiB or more its whole size in bytes.
+    void infoGivesABigFileItsSize() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        QFile big(dir.filePath("Downloads/disk.img"));
+        QVERIFY(big.open(QIODevice::WriteOnly) && big.resize(qint64(3) << 30));
+        big.close();
+        Window w(dir);
+        QVERIFY(w.window);
+        Pane *left = w.backend->left();
+        left->open(dir.filePath("Downloads"));
+        QTRY_VERIFY(left->model()->find("disk.img") >= 0);
+        left->setCurrentIndex(left->model()->find("disk.img"));
+        QTest::keyClick(w.window, Qt::Key_I);
+        auto *info = w.popup("info");
+        QTRY_VERIFY(info->property("visible").toBool());
+        QString size;
+        QTRY_VERIFY(!info->property("rows").toList().isEmpty());
+        for (const QVariant &row : info->property("rows").toList())
+            if (row.toMap().value("label") == "Size")
+                size = row.toMap().value("value").toString();
+        QCOMPARE(size, QLocale().toString(qlonglong(3) << 30) + " bytes");
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // An error's toast reads on the toast, in a red, though the theme's own
+    // red is too pale for it.
+    void anErrorToastReadsOnAnyTheme() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml",
+                      "background = \"#ffffff\"\nforeground = \"#202020\"\nselection_background = \"#c8c8c8\"\ncolor1 = \"#ff8080\"\n"));
+        Window w(dir);
+        QVERIFY(w.window);
+        emit w.backend->notice("Airlift couldn't do that.", true, QString());
+        auto *toast = item(w.window->contentItem(), "toast");
+        QTRY_VERIFY(toast->isVisible());
+        const QColor said = item(w.window->contentItem(), "toastText")->property("color").value<QColor>();
+        QVERIFY2(contrastOf(said, toast->property("color").value<QColor>()) >= 4.5, qPrintable(said.name()));
+        QVERIFY2(said.hsvSaturationF() > 0.2 && said.red() > said.green() * 1.5, qPrintable(said.name()));
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
@@ -1021,6 +1197,31 @@ private slots:
         QTest::keyClick(window, Qt::Key_J);
         QTest::keyClick(window, Qt::Key_Tab);
         QTRY_VERIFY(left->isVisible() && !right->isVisible());
+
+        // The server form fits too: its fields scroll, and Save stays in
+        // the window, for the tallest form (S3) as for SFTP.
+        auto *form = w.popup("serverDialog");
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(form->property("opened").toBool());
+        auto *save = form->findChild<QQuickItem *>("serverSave");
+        auto *fields = form->findChild<QQuickItem *>("serverFields");
+        const auto inside = [&](QQuickItem *it) {
+            const QRectF r = it->mapRectToScene(QRectF(0, 0, it->width(), it->height()));
+            return r.top() >= 0 && r.bottom() <= window->height() && r.left() >= 0 && r.right() <= window->width();
+        };
+        for (const int protocol : {0, 1, 3}) {
+            form->setProperty("protocol", protocol);
+            QTRY_VERIFY2(inside(save), qPrintable(QString("protocol %1").arg(protocol)));
+        }
+        QVERIFY(fields->property("contentHeight").toReal() > fields->height());
+        // Tabbing to the last field brings it into view.
+        QCOMPARE(fields->property("contentY").toReal(), 0.0);
+        auto *last = form->findChild<QQuickItem *>("serverFolder");
+        last->forceActiveFocus();
+        QTRY_VERIFY(fields->property("contentY").toReal() > 0);
+        QTRY_VERIFY(inside(last));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!form->property("visible").toBool());
 
         window->resize(900, 460);
         QTRY_VERIFY(!sidebar->isVisible() && left->isVisible() && right->isVisible());
@@ -1228,6 +1429,7 @@ private slots:
         auto *signIn = w.popup("signIn");
         QTRY_VERIFY(signIn->property("visible").toBool());
         QCOMPARE(signIn->property("title").toString(), QString("Which bucket?"));
+        QCOMPARE(signIn->findChild<QObject *>("signInButton")->property("text").toString(), QString("Open"));
         typeText(window, "media");
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY(!signIn->property("visible").toBool());
@@ -1249,6 +1451,23 @@ private slots:
         const HttpResponse got = http.perform({"GET", QGuiApplication::clipboard()->text().toUtf8(), {}, {}}, CancelToken());
         QCOMPARE(got.status, 200);
         QCOMPARE(got.body, QByteArray("read me"));
+
+        // C on a folder: a bucket's folder is only a prefix, with nothing
+        // to link to, and it says so.
+        QSignalSpy said(w.backend.get(), &Backend::notice);
+        left->setCurrentIndex(left->model()->find("photos"));
+        QTest::keyClick(window, Qt::Key_C);
+        QTRY_COMPARE(said.size(), 1);
+        QCOMPARE(said.first().at(0).toString(), QString("Links are to files. Choose files, not folders."));
+        QVERIFY(!picker->property("visible").toBool());
+
+        // A key's "." and ".." are names, not steps: the path stays as
+        // typed.
+        left->open("/media/photos/../x");
+        QTRY_COMPARE(left->path(), QString("/media/photos/../x"));
+        left->back();
+        QTRY_COMPARE(left->path(), QString("/media"));
+        QTRY_VERIFY(left->model()->find("photos") >= 0);
 
         // F2 on a folder: the count first, then the copy.
         auto *names = w.popup("nameDialog");
@@ -1535,6 +1754,30 @@ private slots:
     // T sends what is selected to the other pane: its row appears there and
     // fills as it lands, the strip says what is moving, P opens the list
     // where Space pauses and carries on, and a taken name is asked about.
+    // The row menu sends too, for the pointer: the marked items go to the
+    // other pane, as with T.
+    void windowSendsFromTheRowMenu() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Window w(dir);
+        QVERIFY(w.window);
+        Pane *left = w.backend->left(), *right = w.backend->right();
+        left->open(dir.filePath("Code/site"));
+        right->open(dir.filePath("Downloads"));
+        QTRY_COMPARE(left->model()->rowCount(), 4);
+        QTRY_COMPARE(right->model()->rowCount(), 1);
+        left->setCurrentIndex(left->model()->find("notes.md"));
+        QTest::keyClick(w.window, Qt::Key_F10, Qt::ShiftModifier);
+        auto *menu = w.popup("rowMenu");
+        QTRY_VERIFY(menu->property("opened").toBool());
+        auto *send = menu->findChild<QQuickItem *>("rowSend");
+        QVERIFY(send && send->isEnabled());
+        QMetaObject::invokeMethod(send, "click");
+        QTRY_VERIFY(QFile::exists(dir.filePath("Downloads/notes.md")));
+        QTRY_VERIFY(right->model()->find("notes.md") >= 0);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
     void windowSendsWithTAndAsksAboutTakenNames() {
         QTemporaryDir dir;
         makeHome(dir.path());
@@ -1558,6 +1801,32 @@ private slots:
         };
         QVERIFY(arriving("disk.img"));
         QVERIFY(!QFile::exists(dir.filePath("Downloads/disk.img")));
+        // Its name is quieter while it arrives, and still reads on its
+        // fill, dark or light.
+        for (int appearance = 0; appearance < 2; ++appearance) {
+            QTest::qWait(250);
+            const QColor accent = w.theme.accent();
+            const QColor ground = QColor::fromRgbF(accent.redF() * .14 + w.theme.background().redF() * .86,
+                                                   accent.greenF() * .14 + w.theme.background().greenF() * .86,
+                                                   accent.blueF() * .14 + w.theme.background().blueF() * .86);
+            int names = 0;
+            std::function<void(QQuickItem *)> measure = [&](QQuickItem *it) {
+                if (it->isVisible() && it->inherits("QQuickText") && it->property("text").toString().endsWith("disk.img")) {
+                    ++names;
+                    const QColor c = it->property("color").value<QColor>();
+                    const qreal o = it->opacity();
+                    const QColor seen = QColor::fromRgbF(c.redF() * o + ground.redF() * (1 - o), c.greenF() * o + ground.greenF() * (1 - o),
+                                                         c.blueF() * o + ground.blueF() * (1 - o));
+                    QVERIFY2(contrastOf(seen, ground) >= 4.5, qPrintable(seen.name() + " on " + ground.name()));
+                    QVERIFY(contrastOf(seen, ground) < contrastOf(w.theme.foreground(), ground));
+                }
+                for (QQuickItem *child : it->childItems())
+                    measure(child);
+            };
+            measure(item(window->contentItem(), "rightPane"));
+            QCOMPARE(names, 1);
+            w.theme.toggleAppearance();
+        }
         auto *text = item(window->contentItem(), "transferText");
         QTRY_COMPARE(text->property("text").toString(), QString("disk.img  →  Downloads"));
         QTest::keyClick(window, Qt::Key_P);
@@ -1565,7 +1834,13 @@ private slots:
         QTRY_VERIFY(panel->isVisible());
         QTest::keyClick(window, Qt::Key_Space);
         QTRY_COMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused));
+        // With the list open, the strip doesn't tell you to open it.
+        QTRY_COMPARE(text->property("text").toString(), QString("1 transfer paused."));
+        QTest::keyClick(window, Qt::Key_P);
+        QTRY_VERIFY(!panel->isVisible());
         QTRY_COMPARE(text->property("text").toString(), QString("1 transfer paused. Press P to carry on."));
+        QTest::keyClick(window, Qt::Key_P);
+        QTRY_VERIFY(panel->isVisible());
         QTest::keyClick(window, Qt::Key_Space);
         QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), 0, 30000);
         QTRY_VERIFY(!panel->isVisible());
@@ -1676,6 +1951,20 @@ private slots:
         QVERIFY(contrast(light.quiet(0.2), QColor("#ffffff")) >= 4.5);
         QVERIFY(contrast(light.quiet(0.4, selection), selection) >= 4.5);
         QVERIFY(contrast(light.quiet(0.2, selection, 3), selection) >= 3);
+
+        // An error's red on a selected row reads, and is still a red, on
+        // a dark theme and a light one.
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "background = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+                                                         "selection_background = \"#515c7e\"\ncolor1 = \"#f7768e\"\n"));
+        Theme dark(dir.path());
+        // Each theme's selected row, as the window draws it.
+        for (const auto &[theme, red, row] : {std::tuple{&dark, QColor("#f7768e"), dark.selection()},
+                                              std::tuple{&light, QColor("#ff3030"), light.selection()}}) {
+            QVERIFY(contrast(red, row) < 4.5);
+            const QColor shown = theme->legible(red, row);
+            QVERIFY2(contrast(shown, row) >= 4.5, qPrintable(shown.name()));
+            QVERIFY2(shown.hsvSaturationF() > 0.2 && std::abs(shown.hsvHueF() - red.hsvHueF()) < 0.06, qPrintable(shown.name()));
+        }
     }
 
     void translatorFollowsTheLanguageFile() {

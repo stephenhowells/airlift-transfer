@@ -158,6 +158,9 @@ Each is the quieter option, and cheap to change.
 - **Up to four transfers at once on this computer**; a server gets its own limit (3 by default, browsing included).
 - **A presigned link asks how long it lasts** (1 hour, 1 day or 7 days, the longest SigV4 allows) each time; a bucket with a public address copies that instead and doesn't ask. The toast says how long the link works.
 - **The sidebar's detail for a bucket server** is its bucket and service ("media · Amazon S3", or the endpoint's host).
+- **A form password is held until the server takes it**; S3 secret keys and session tokens from the form go to the keyring at once, because S3 has no prompt to fall back on if a held one were lost before the first connection.
+- **"Press P" shows only while the transfer list is closed**; a batch's failure message (and its desktop notification) no longer carries it.
+- **An S3 rename never deletes an original that changed after it was copied**: each delete carries the copied ETag (`If-Match`, or `<ETag>` in DeleteObjects; AWS honours both since September 2025, other services may ignore them).
 - **The test and release workflows** and the AUR files arrive in phase 8, as the brief orders; `packaging/PKGBUILD`, which `bin/update` builds, comes with phase 1.
 
 ## Sources checked for this plan
@@ -168,6 +171,7 @@ Each is the quieter option, and cheap to change.
 - libcurl thread safety: https://curl.se/libcurl/c/threadsafe.html; `CURLOPT_POSTQUOTE`, `CURLOPT_XFERINFOFUNCTION`, `CURLOPT_CERTINFO` on curl.se
 - libcurl FTP: `CURLOPT_USE_SSL`, `CURLOPT_PINNEDPUBLICKEY`, `CURLOPT_FTP_FILEMETHOD`, `CURLOPT_QUOTE`, `CURLOPT_PREQUOTE`, `CURLOPT_RESUME_FROM_LARGE`, `CURLOPT_FTP_USE_EPSV`, `CURLOPT_DEBUGFUNCTION`, `CURLMOPT_MAXCONNECTS` on curl.se; MLSD and MLST: RFC 3659; FTP over TLS: RFC 4217
 - Real listings: vsftpd 3.0.5, ProFTPD 1.3.8c and Pure-FTPd 1.0.50 (`tests/listings/`); published ones from Apache Commons Net's parser tests, Cyberduck #13294 (FileZilla Server 1.3 MLSD) and FluentFTP #1585 (Serv-U MLSD)
+- S3 conditional deletes: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html
 - S3 CopyObject: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html; integrity: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html
 - R2 multipart: https://developers.cloudflare.com/r2/objects/multipart-objects/; S3 compatibility: https://developers.cloudflare.com/r2/api/s3/api/
 - rclone S3 metadata: https://rclone.org/s3/

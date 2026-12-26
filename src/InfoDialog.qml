@@ -43,7 +43,7 @@ Dialog {
             return []
         const rows = [{ label: qsTr("Kind"), value: d.kind }]
         if (!d.folder)
-            rows.push({ label: qsTr("Size"), value: qsTr("%Ln bytes", "", d.size) })
+            rows.push({ label: qsTr("Size"), value: d.size })
         rows.push({ label: qsTr("Modified"), value: new Date(d.modified).toLocaleString(Qt.locale(), Locale.LongFormat) })
         if (d.linkTarget !== "")
             rows.push({ label: qsTr("Link to"), value: d.linkTarget })

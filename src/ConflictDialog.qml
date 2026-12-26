@@ -74,6 +74,9 @@ Dialog {
     }
     function focusFirst() { (dialog.question.oldFolder ? keepBothButton : replaceButton).forceActiveFocus() }
     onAboutToShow: dialog.focusFirst()
+    // The next question can come while this one fades out, when open()
+    // doesn't take: it opens again once closed.
+    onClosed: if (backend.transfers.question.name !== undefined && !dialog.answered) dialog.open()
     onRejected: dialog.answer(dialog.skip)
 
     ColumnLayout {

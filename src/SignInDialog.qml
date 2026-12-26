@@ -169,7 +169,7 @@ Dialog {
             PrimaryButton {
                 id: trustButton
                 objectName: "signInButton"
-                text: dialog.hostKey ? qsTr("Trust and Connect") : qsTr("Sign In")
+                text: dialog.hostKey ? qsTr("Trust and Connect") : (dialog.question.action || qsTr("Sign In"))
                 onClicked: dialog.answer(true)
                 Keys.onReturnPressed: dialog.answer(true)
                 Keys.onEnterPressed: dialog.answer(true)

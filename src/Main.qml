@@ -620,10 +620,13 @@ ApplicationWindow {
             win.popupAt(transferMenu, at)
         }
         onClosed: if (transferStrip.open) transferStrip.list.forceActiveFocus()
+        // A failed one has Try Again instead.
         AirliftMenuItem {
-            text: transferMenu.phase === 3 || transferMenu.phase === 5 ? qsTr("Carry On") : qsTr("Pause")
-            onTriggered: transferMenu.phase === 3 || transferMenu.phase === 5 ? backend.transfers.resume(transferMenu.row)
-                                                                              : backend.transfers.pause(transferMenu.row)
+            objectName: "transferPause"
+            visible: transferMenu.phase !== 5
+            height: visible ? implicitHeight : 0
+            text: transferMenu.phase === 3 ? qsTr("Carry On") : qsTr("Pause")
+            onTriggered: transferMenu.phase === 3 ? backend.transfers.resume(transferMenu.row) : backend.transfers.pause(transferMenu.row)
         }
         AirliftMenuItem { text: qsTr("Try Again"); enabled: transferMenu.phase === 5; onTriggered: backend.transfers.retry(transferMenu.row) }
         AirliftMenuItem {
@@ -676,6 +679,12 @@ ApplicationWindow {
         AirliftMenuItem { text: qsTr("Open"); enabled: !rowMenu.many; onTriggered: win.openCurrent() }
         AirliftMenuItem { text: qsTr("Info"); enabled: !rowMenu.many; onTriggered: win.showInfo() }
         AirliftMenuItem { text: qsTr("Rename…"); enabled: !rowMenu.many; onTriggered: win.rename() }
+        // T, by pointer.
+        AirliftMenuItem {
+            objectName: "rowSend"
+            text: qsTr("Send to the Other Pane")
+            onTriggered: backend.transfer(rowMenu.side, win.focused.selection())
+        }
         AirliftSeparator {}
         AirliftMenuItem { text: qsTr("Copy Link"); onTriggered: backend.copyLink(rowMenu.side) }
         AirliftMenuItem { text: qsTr("Copy Path"); onTriggered: backend.copyPath(rowMenu.side) }

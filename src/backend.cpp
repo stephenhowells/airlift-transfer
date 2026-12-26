@@ -11,8 +11,10 @@
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLocale>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <limits>
 
 #include "ftpfilesystem.h"
 #include "localfilesystem.h"
@@ -673,6 +675,12 @@ void Backend::copyLink(int side, int seconds) {
         return;
     const Server *server = m_servers.find(pane(side)->source());
     if (server && server->storage()) {
+        // A bucket's folder is only a prefix: there is nothing to link to.
+        for (const QString &name : names)
+            if (pane(side)->model()->isFolder(pane(side)->model()->find(name))) {
+                emit notice(tr("Links are to files. Choose files, not folders."), true, {});
+                return;
+            }
         const Capabilities capabilities = pane(side)->connection()->capabilities();
         if (!capabilities.has(Capabilities::PublicLink) && seconds <= 0) {
             emit linkLifetimeWanted(side);
@@ -774,7 +782,7 @@ int Backend::info(int side, const QString &name) {
             }
             emit infoReady(int(id), {{"name", FileEntry::visibleName(entry.name)},
                                      {"kind", entry.kind},
-                                     {"size", double(entry.size)},
+                                     {"size", exactSize(entry.size)},
                                      {"modified", double(entry.modified)},
                                      {"mode", int(entry.mode)},
                                      {"owner", entry.owner},
@@ -784,6 +792,16 @@ int Backend::info(int side, const QString &name) {
                                      {"folder", entry.isFolder()}});
         });
     return int(request.id);
+}
+
+// "%Ln bytes" counts in an int: past 2 GiB the plural form is chosen by the
+// last six digits (all any language's rules look at), and the whole number
+// written in.
+QString Backend::exactSize(qint64 size) {
+    if (size <= std::numeric_limits<int>::max())
+        return tr("%Ln bytes", "", int(size));
+    const int form = int(size % 1000000) + 1000000;
+    return tr("%Ln bytes", "", form).replace(QLocale().toString(form), QLocale().toString(qlonglong(size)));
 }
 
 void Backend::openArguments(const QStringList &arguments, const QString &directory) {

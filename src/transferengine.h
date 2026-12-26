@@ -83,8 +83,6 @@ public:
     Q_INVOKABLE void move(int row, int delta);
     // Takes a failed row off the list.
     Q_INVOKABLE void dismiss(int row);
-    Q_INVOKABLE void pauseAll();
-    Q_INVOKABLE void resumeAll();
     Q_INVOKABLE void answer(int choice, bool all);
 
     // Quitting: stops every transfer, keeping its partial and checkpoint to

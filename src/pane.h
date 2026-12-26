@@ -125,6 +125,8 @@ signals:
     void capabilitiesChanged();
 
 private:
+    // Its folders are folders (not a bucket's keys), so a path can be tidied.
+    bool realFolders(const QString &source) const;
     struct Location {
         QString source, path;
         bool operator==(const Location &other) const { return source == other.source && path == other.path; }

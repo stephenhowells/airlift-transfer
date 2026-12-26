@@ -222,7 +222,17 @@ qreal contrastBetween(const QColor &a, const QColor &b) {
 
 QColor Theme::legible(const QColor &color, const QColor &surface, qreal contrast) const {
     const QColor ground = surface.isValid() ? over(surface, surface.alphaF(), background()) : background();
-    return contrastBetween(color, ground) >= contrast ? color : quiet(0.8, surface, contrast);
+    if (contrastBetween(color, ground) >= contrast)
+        return color;
+    // Lightened on a dark surface, darkened on a light one, until it
+    // reads: a red stays a red.
+    const QColor extreme = luminance(ground) < 0.18 ? QColor(Qt::white) : QColor(Qt::black);
+    for (int step = 1; step < 20; ++step) {
+        const QColor nudged = over(extreme, step / 20.0, color);
+        if (contrastBetween(nudged, ground) >= contrast)
+            return nudged;
+    }
+    return quiet(0.8, surface, contrast);
 }
 
 QColor Theme::quiet(qreal strength, const QColor &surface, qreal contrast) const {

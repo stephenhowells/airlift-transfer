@@ -170,6 +170,7 @@ signals:
     void keyFileChosen(const QString &path);
 
 private:
+    static QString exactSize(qint64 size);
     struct Place {
         QString name, path;
     };

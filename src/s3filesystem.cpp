@@ -330,6 +330,7 @@ FsError S3FileSystem::connect(const CancelToken &token) {
                 question.title = tr("Which bucket?");
                 question.message = tr("This token can't list buckets. Which bucket should Airlift open?");
                 question.fields = {{tr("Bucket"), false}};
+                question.action = tr("Open");
                 const Prompter::Answer answer = m_prompter->ask(question, token);
                 if (!answer.accepted || answer.values.value(0).trimmed().isEmpty())
                     return FsError(FsError::Cancelled, {});

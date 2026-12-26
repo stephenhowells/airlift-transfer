@@ -697,7 +697,8 @@ void TransferEngine::finishBatch(const QString &id) {
     const QString to = endLabel(batch.dest, batch.destFolder);
     QString text;
     if (batch.failed > 0)
-        text = tr("%Ln items didn't arrive at %1. Press P to see why.", "", batch.failed).arg(to);
+        // The strip adds "Press P to see why" while its list is closed.
+        text = tr("%Ln items didn't arrive at %1.", "", batch.failed).arg(to);
     else if (batch.sent == 1 && batch.items == 1)
         text = tr("Sent %1 to %2.").arg(FileEntry::visibleName(batch.firstName), to);
     else if (batch.sent > 0)
@@ -849,17 +850,6 @@ void TransferEngine::move(int row, int delta) {
     save(m_jobs[row].get());
     save(m_jobs[to].get());
     emit summaryChanged();
-}
-
-void TransferEngine::pauseAll() {
-    for (int i = 0; i < rowCount(); ++i)
-        pause(i);
-}
-
-void TransferEngine::resumeAll() {
-    for (int i = 0; i < rowCount(); ++i)
-        if (job(i)->state == Paused)
-            resume(i);
 }
 
 void TransferEngine::suspendAll() {

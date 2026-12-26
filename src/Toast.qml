@@ -51,7 +51,7 @@ Rectangle {
                             - (actionLabel.visible ? actionLabel.implicitWidth + toast.ui * 1.2 : 0))
             elide: Text.ElideRight
             textFormat: Text.PlainText
-            color: toast.error ? theme.colors.red : theme.foreground
+            color: toast.error ? theme.legible(theme.colors.red, toast.color) : theme.foreground
         }
         Label {
             id: actionLabel

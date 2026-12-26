@@ -19,7 +19,8 @@ Prompter::Answer Prompter::ask(const Question &question, const CancelToken &toke
                             {"message", question.message},
                             {"fingerprint", question.fingerprint},
                             {"fields", fields},
-                            {"remember", question.offerRemember}};
+                            {"remember", question.offerRemember},
+                            {"action", question.action}};
     QMetaObject::invokeMethod(this, [this, shown] { enqueue(shown); }, Qt::QueuedConnection);
 
     QMutexLocker locker(&m_lock);

@@ -375,6 +375,7 @@ shot transfer-failed 1280x800 "J J T P" Downloads Documents/Shared read_only
 shot bucket 1280x800 "J J" "" "" with_buckets
 shot bucket-light 1280x800 "D J J" "" "" with_buckets
 shot bucket-tile 640x460 "J" "" "" with_buckets
+shot new-s3-tile 640x460 "N Shift+Tab Shift+Tab Space" "" "" with_buckets
 shot which-bucket 1280x800 "" "" "" buckets_scoped
 shot new-s3 1280x800 "N Shift+Tab Shift+Tab Space" "" "" with_buckets
 shot new-r2 1280x800 "N Shift+Tab Space" "" "" with_buckets

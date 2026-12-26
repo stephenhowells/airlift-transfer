@@ -54,7 +54,7 @@ QString Pane::title() const {
         return m_path.isEmpty() || m_path == QLatin1String("/") ? m_sourceName : FileEntry::visibleName(Paths::name(m_path));
     if (m_path == m_home)
         return tr("Home");
-    return Paths::name(m_path);
+    return FileEntry::visibleName(Paths::name(m_path));
 }
 
 QVariantList Pane::crumbs() const {
@@ -118,8 +118,17 @@ void Pane::setError(const FsError &error) {
     emit errorChanged();
 }
 
+bool Pane::realFolders(const QString &source) const {
+    if (source.isEmpty())
+        return true;
+    const std::optional<Source> found = sources ? sources(source) : std::nullopt;
+    return found && found->connection && found->connection->capabilities().has(Capabilities::RealFolders);
+}
+
 void Pane::open(const QString &path) {
-    const QString clean = QDir::cleanPath(path);
+    // A bucket's keys can hold "." and ".." as names: only a real folder's
+    // path is tidied.
+    const QString clean = realFolders(m_source) ? QDir::cleanPath(path) : path;
     if (clean == m_path) {
         reload();
         return;
@@ -134,7 +143,7 @@ void Pane::openSource(const QString &source, const QString &path) {
         return;
     }
     push();
-    go({source, source.isEmpty() && path.isEmpty() ? m_home : path.isEmpty() ? QString() : QDir::cleanPath(path)}, {});
+    go({source, source.isEmpty() && path.isEmpty() ? m_home : path.isEmpty() || !realFolders(source) ? path : QDir::cleanPath(path)}, {});
 }
 
 bool Pane::openRow(int row) {

@@ -448,10 +448,11 @@ Item {
                 text: (view.LayoutMirroring.enabled ? "\u200F" : "\u200E") + row.displayName
                 // In the middle, so the extension stays in view.
                 elide: Text.ElideMiddle
-                color: view.fg
-                // Reduced strength until it has landed and been checked.
-                opacity: row.arriving ? 0.5 : 1
-                Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+                // Quieter until it has landed and been checked, and still
+                // legible on the fill.
+                color: row.arriving ? theme.quiet(0.5, Qt.tint(row.surface, Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.14)))
+                                    : view.fg
+                Behavior on color { ColorAnimation { duration: 180; easing.type: Easing.OutCubic } }
             }
 
             Label {

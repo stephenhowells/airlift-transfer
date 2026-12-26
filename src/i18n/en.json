@@ -105,9 +105,9 @@
     "one": "%Ln item",
     "other": "%Ln items"
   },
-  "%Ln items didn't arrive at %1. Press P to see why.": {
-    "one": "%Ln item didn't arrive at %1. Press P to see why.",
-    "other": "%Ln items didn't arrive at %1. Press P to see why."
+  "%Ln items didn't arrive at %1.": {
+    "one": "%Ln item didn't arrive at %1.",
+    "other": "%Ln items didn't arrive at %1."
   },
   "%Ln min left": {
     "one": "%Ln min left",
@@ -121,9 +121,17 @@
     "one": "%Ln selected",
     "other": "%Ln selected"
   },
+  "%Ln transfers failed.": {
+    "one": "%Ln transfer failed.",
+    "other": "%Ln transfers failed."
+  },
   "%Ln transfers failed. Press P to see why.": {
     "one": "%Ln transfer failed. Press P to see why.",
     "other": "%Ln transfers failed. Press P to see why."
+  },
+  "%Ln transfers paused.": {
+    "one": "%Ln transfer paused.",
+    "other": "%Ln transfers paused."
   },
   "%Ln transfers paused. Press P to carry on.": {
     "one": "%Ln transfer paused. Press P to carry on.",
@@ -291,6 +299,7 @@
   "Line breaks can't be sent to an FTP server. Remove them.": "Line breaks can't be sent to an FTP server. Remove them.",
   "Link lasts": "Link lasts",
   "Link to": "Link to",
+  "Links are to files. Choose files, not folders.": "Links are to files. Choose files, not folders.",
   "Links are to files: choose one inside the bucket.": "Links are to files: choose one inside the bucket.",
   "Menu": "Menu",
   "Modified": "Modified",
@@ -355,6 +364,7 @@
   "Pin This Folder": "Pin This Folder",
   "Places": "Places",
   "Port": "Port",
+  "Press P to see why.": "Press P to see why.",
   "Public address, for Copy Link": "Public address, for Copy Link",
   "Quit": "Quit",
   "Quit while files are moving?": "Quit while files are moving?",
@@ -386,6 +396,7 @@
   "Select one item to rename it.": "Select one item to rename it.",
   "Select or unselect one": "Select or unselect one",
   "Send to the other pane": "Send to the other pane",
+  "Send to the Other Pane": "Send to the Other Pane",
   "Sent %1 to %2.": "Sent %1 to %2.",
   "Sent %Ln items to %1.": {
     "one": "Sent %Ln item to %1.",

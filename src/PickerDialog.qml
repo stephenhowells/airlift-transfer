@@ -122,8 +122,11 @@ Popup {
                 required property int index
                 width: ListView.view.width
                 height: Math.round(picker.ui * 2.3)
+                // What the row's text sits on.
+                readonly property color surface: highlight.shown ? theme.selection : theme.background
 
                 RowHighlight {
+                    id: highlight
                     anchors.fill: parent
                     on: row.index === list.currentIndex
                 }
@@ -139,7 +142,7 @@ Popup {
                         Layout.preferredWidth: Math.round(picker.ui * 1.1)
                         Layout.preferredHeight: Math.round(picker.ui * 1.1)
                         name: row.modelData.glyph ?? ""
-                        color: theme.quiet(0.55, theme.background, 3)
+                        color: theme.quiet(0.55, row.surface, 3)
                     }
                     Label {
                         Layout.fillWidth: true
@@ -157,7 +160,7 @@ Popup {
                         text: row.modelData.detail ?? ""
                         elide: Text.ElideMiddle
                         font.pixelSize: Math.round(picker.ui * 0.86)
-                        color: theme.quiet(0.55, theme.background, 4.5)
+                        color: theme.quiet(0.55, row.surface, 4.5)
                     }
                 }
 
