@@ -51,6 +51,7 @@ ApplicationWindow {
                                    || nameDialog.visible || picker.visible || info.visible || details.visible
                                    || serverDialog.visible || signIn.visible || permissions.visible
                                    || conflict.visible || transferStrip.open || transferMenu.visible
+                                   || batchRename.visible || preview.visible
 
     // What a pane's file system can do (Capabilities in filesystem.h).
     readonly property int canChangePermissions: 2
@@ -131,7 +132,7 @@ ApplicationWindow {
         if (names.length === 0)
             return
         if (names.length > 1) {
-            toast.show(qsTr("Select one item to rename it."), false)
+            batchRename.ask(win.side, names)
             return
         }
         const side = win.side
@@ -159,6 +160,15 @@ ApplicationWindow {
             nameDialog.busy = true
             nameDialog.request = backend.makeFolder(side, name)
         })
+    }
+
+    // A look at the row the keyboard is on (Space).
+    function showPreview() {
+        const row = win.focused.currentIndex
+        if (row < 0)
+            return
+        const folder = win.focused.model.isFolder(row)
+        preview.show(win.side, win.focused.model.nameAt(row), folder ? "" : win.focusedView.bytes(win.focused.model.sizeAt(row)))
     }
 
     function showInfo() {
@@ -236,6 +246,8 @@ ApplicationWindow {
     Shortcut { sequences: ["Return", "Enter"]; enabled: !win.typing; onActivated: win.openCurrent() }
     Shortcut { sequence: "Tab"; enabled: !win.typing; onActivated: win.otherPane() }
     Shortcut { sequence: "I"; enabled: !win.typing; onActivated: win.showInfo() }
+    Shortcut { sequence: "Space"; enabled: !win.typing; onActivated: win.showPreview() }
+    Shortcut { sequence: "E"; enabled: !win.typing; onActivated: backend.edit(win.side) }
     Shortcut { sequence: "F2"; enabled: !win.typing; onActivated: win.rename() }
     Shortcut { sequence: "Shift+N"; enabled: !win.typing; onActivated: win.newFolder() }
     Shortcut { sequence: "Delete"; enabled: !win.typing; onActivated: win.askDelete() }
@@ -346,6 +358,7 @@ ApplicationWindow {
             rightPane.answered(request, error)
             permissions.answered(request, error)
         }
+        function onPreviewReady(request, details) { preview.answered(request, details) }
         function onInfoReady(request, details) {
             if (request === info.request)
                 info.show(details)
@@ -658,6 +671,15 @@ ApplicationWindow {
                     qsTr("Transfers stop now and carry on from where they stopped next time you open Airlift."),
                     qsTr("Quit"), () => { win.quitting = true; backend.quit() })
     }
+    // A file being edited changed on its server meanwhile.
+    Connections {
+        target: backend.edits
+        function onChangedOnServer(id, name, where) {
+            confirm.ask(qsTr("%1 changed on %2").arg(name).arg(where),
+                        qsTr("Someone changed it after you opened it. Replace their version with yours? If you don't, your changes stay in the copy you're editing."),
+                        qsTr("Replace"), () => backend.edits.replace(id))
+        }
+    }
     Connections {
         target: backend.transfers
         // One notification for a batch that finished while you were away.
@@ -670,15 +692,19 @@ ApplicationWindow {
         objectName: "rowMenu"
         property int side: 0
         property bool many: false
+        property bool folder: false
         function show(side, at) {
             win.side = side
             rowMenu.side = side
             rowMenu.many = win.focused.selection().length > 1
+            rowMenu.folder = win.focused.model.isFolder(win.focused.currentIndex)
             win.popupAt(rowMenu, at)
         }
         AirliftMenuItem { text: qsTr("Open"); enabled: !rowMenu.many; onTriggered: win.openCurrent() }
         AirliftMenuItem { text: qsTr("Info"); enabled: !rowMenu.many; onTriggered: win.showInfo() }
-        AirliftMenuItem { text: qsTr("Rename…"); enabled: !rowMenu.many; onTriggered: win.rename() }
+        AirliftMenuItem { text: qsTr("Preview"); enabled: !rowMenu.many && !rowMenu.folder; onTriggered: win.showPreview() }
+        AirliftMenuItem { text: qsTr("Edit"); enabled: !rowMenu.many && !rowMenu.folder; onTriggered: backend.edit(rowMenu.side) }
+        AirliftMenuItem { text: qsTr("Rename…"); onTriggered: win.rename() }
         // T, by pointer.
         AirliftMenuItem {
             objectName: "rowSend"
@@ -737,6 +763,19 @@ ApplicationWindow {
         objectName: "nameDialog"
         // The request this dialog waits on.
         property int request: -1
+    }
+    BatchRenameDialog { id: batchRename; objectName: "batchRename" }
+    PreviewDialog {
+        id: preview
+        objectName: "preview"
+        // J and K move on to the next file and show it.
+        onStepRequested: (delta) => {
+            const row = win.focused.currentIndex
+            win.focused.step(delta)
+            if (win.focused.currentIndex !== row)
+                win.showPreview()
+        }
+        onShowDetails: (message, detail) => win.showDetails(message, detail)
     }
     HelpOverlay { id: help; objectName: "help" }
     PickerDialog {

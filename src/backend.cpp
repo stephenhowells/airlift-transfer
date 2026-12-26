@@ -12,8 +12,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocale>
+#include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QUuid>
 #include <limits>
 
 #include "ftpfilesystem.h"
@@ -36,7 +38,18 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
         m_folders.state = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + "/airlift-transfer";
     if (m_folders.home.isEmpty())
         m_folders.home = QDir::homePath();
+    if (m_folders.cache.isEmpty())
+        m_folders.cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/airlift-transfer";
     opener = [](const QUrl &url) { return QDesktopServices::openUrl(url); };
+    editor = [this](const QString &path) {
+        // Omarchy opens $EDITOR, in a terminal when it needs one.
+        const QString launcher = QStandardPaths::findExecutable(QStringLiteral("omarchy-launch-editor"));
+        if (!launcher.isEmpty())
+            return QProcess::startDetached(launcher, {path});
+        return opener(QUrl::fromLocalFile(path));
+    };
+    m_ownedImages = new PreviewImages;
+    m_images = m_ownedImages;
 
     m_undoExpiry.setSingleShot(true);
     m_undoExpiry.setInterval(UndoMs);
@@ -116,6 +129,12 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
         return server && (server->signIn == Server::Password || server->protocol == Server::Ftp);
     };
     m_transfers = std::make_unique<TransferEngine>(ends, m_folders.state + QStringLiteral("/journal.sqlite3"));
+    EditSessions::Hooks edits;
+    edits.connection = [this](const QString &source) { return m_servers.connection(source); };
+    edits.label = ends.label;
+    edits.open = [this](const QString &path) { return editor(path); };
+    m_edits = std::make_unique<EditSessions>(edits, m_folders.cache + QStringLiteral("/edit"));
+    connect(m_edits.get(), &EditSessions::notice, this, &Backend::notice);
     // Each pane lists what is arriving in the folder it shows, and fills
     // those rows as the bytes land.
     const auto showArrivals = [this] {
@@ -151,6 +170,7 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
 
 Backend::~Backend() {
     saveState();
+    delete m_ownedImages;
 }
 
 QVariantList Backend::places() const {
@@ -518,6 +538,99 @@ int Backend::rename(int side, const QString &name, const QString &newName) {
     return int(request.id);
 }
 
+QList<RenameRow> Backend::renamePlan(int side, const QStringList &names, const QVariantMap &rules) {
+    const FileListModel *model = pane(side)->model();
+    // Numbered in the order the pane shows them, not the order marked.
+    QStringList ordered = names;
+    std::sort(ordered.begin(), ordered.end(), [model](const QString &a, const QString &b) { return model->find(a) < model->find(b); });
+    const QSet<QString> chosen(names.begin(), names.end());
+    QList<RenameItem> items;
+    for (const QString &name : std::as_const(ordered))
+        items << RenameItem{name, model->isFolder(model->find(name))};
+    QStringList others;
+    for (const FileEntry &entry : model->entries())
+        if (!chosen.contains(entry.name))
+            others << entry.name;
+    RenameRules parsed;
+    parsed.find = rules.value("find").toString();
+    parsed.replace = rules.value("replace").toString();
+    parsed.letterCase = RenameRules::Case(std::clamp(rules.value("letterCase").toInt(), 0, 3));
+    parsed.prefix = rules.value("prefix").toString();
+    parsed.suffix = rules.value("suffix").toString();
+    parsed.numberFrom = rules.contains("numberFrom") ? rules.value("numberFrom").toInt() : -1;
+    QList<RenameRow> rows = BatchRename::plan(items, parsed, others);
+    // A bucket's folder is renamed by copying everything in it, which the
+    // single rename counts and asks about first; a batch doesn't.
+    if (!pane(side)->connection()->capabilities().has(Capabilities::CheapFolderRename))
+        for (int i = 0; i < rows.size(); ++i)
+            if (items[i].folder && rows[i].changed())
+                rows[i].problem = tr("Rename folders here one at a time, so Airlift can say how much each copies.");
+    return rows;
+}
+
+QVariantList Backend::planRenames(int side, const QStringList &names, const QVariantMap &rules) {
+    QVariantList rows;
+    for (const RenameRow &row : renamePlan(side, names, rules))
+        rows << QVariantMap{{"from", FileEntry::visibleName(row.from)},
+                            {"to", FileEntry::visibleName(row.to)},
+                            {"changed", row.changed()},
+                            {"problem", row.problem}};
+    return rows;
+}
+
+void Backend::batchRename(int side, const QStringList &names, const QVariantMap &rules) {
+    QList<QPair<QString, QString>> moves;
+    for (const RenameRow &row : renamePlan(side, names, rules)) {
+        if (!row.problem.isEmpty()) {
+            emit notice(row.problem, true, {});
+            return;
+        }
+        if (row.changed())
+            moves << qMakePair(row.from, row.to);
+    }
+    // Names that swap or chain run in an order where each is free when
+    // its turn comes; FileSystem::rename never replaces.
+    const QList<QPair<QString, QString>> steps = BatchRename::steps(moves, QUuid::createUuid().toString(QUuid::Id128).left(8));
+    if (steps.isEmpty())
+        return;
+    Pane *target = pane(side);
+    const QString source = target->source(), folder = target->path();
+    const QString current = target->model()->nameAt(target->currentIndex());
+    QString currentTo;
+    for (const auto &move : std::as_const(moves))
+        if (move.first == current)
+            currentTo = move.second;
+    auto done = std::make_shared<int>(0);
+    target->connection()->run<FsError>(
+        this,
+        [steps, folder, done](FileSystem &fs, const CancelToken &token, RequestId) {
+            for (const auto &[from, to] : steps) {
+                if (const FsError error = fs.rename(Paths::join(folder, from), Paths::join(folder, to), token); error.failed())
+                    return error;
+                ++*done;
+            }
+            return FsError();
+        },
+        [this, target, source, folder, steps, done, currentTo, total = int(moves.size())](RequestId, const FsError &error) {
+            // Undone last first, so a ring unwinds through its temporary name.
+            Undo undo{Undo::Rename, {}, folder, source};
+            int renamed = 0;
+            for (int i = *done - 1; i >= 0; --i) {
+                undo.moves << qMakePair(Paths::join(folder, steps[i].second), Paths::join(folder, steps[i].first));
+                renamed += BatchRename::temporary(steps[i].second) ? 0 : 1;
+            }
+            if (!currentTo.isEmpty() && !error.failed() && target->source() == source && target->path() == folder)
+                target->select(currentTo);
+            if (*done == 0)
+                emit notice(error.message, true, error.detail);
+            else if (error.failed())
+                offerUndo(undo, tr("Renamed %1 of %Ln items. %2", "", total).arg(renamed).arg(error.message));
+            else
+                offerUndo(undo, tr("Renamed %Ln items.", "", total));
+            reloadFolder(source, folder);
+        });
+}
+
 int Backend::makeFolder(int side, const QString &name) {
     if (const FsError bad = LocalFileSystem::checkName(name); bad.failed())
         return refuse(bad);
@@ -751,11 +864,35 @@ void Backend::copyText(const QString &text) {
     emit notice(tr("Copied."), false, {});
 }
 
+void Backend::edit(int side) {
+    Pane *from = pane(side);
+    const QStringList names = from->selection();
+    if (names.size() != 1) {
+        if (names.size() > 1)
+            emit notice(tr("Select one file to edit it."), false, {});
+        return;
+    }
+    if (from->model()->isFolder(from->model()->find(names[0]))) {
+        emit notice(tr("Folders can't be edited. Choose a file."), false, {});
+        return;
+    }
+    const QString path = from->pathOf(names[0]);
+    if (from->remote()) {
+        m_edits->edit(from->source(), path);
+        return;
+    }
+    if (!editor(path))
+        emit notice(tr("%1 couldn't be opened. Check that an app is set up for this kind of file.").arg(FileEntry::visibleName(names[0])),
+                    true, {});
+}
+
 void Backend::openFile(int side, const QString &name) {
     if (name.isEmpty())
         return;
     if (pane(side)->remote()) {
-        emit notice(tr("Files on %1 can't be opened from here yet.").arg(pane(side)->sourceName()), false, {});
+        emit notice(tr("Press E to open a copy of %1 and send each save back to %2.")
+                        .arg(FileEntry::visibleName(name), pane(side)->sourceName()),
+                    false, {});
         return;
     }
     if (!opener(QUrl::fromLocalFile(pane(side)->pathOf(name))))
@@ -792,6 +929,47 @@ int Backend::info(int side, const QString &name) {
                                      {"folder", entry.isFolder()}});
         });
     return int(request.id);
+}
+
+int Backend::preview(int side, const QString &name) {
+    endPreview();
+    Pane *target = pane(side);
+    const int row = target->model()->find(name);
+    const qint64 size = row >= 0 ? target->model()->at(row).size : -1;
+    const QString shown = FileEntry::visibleName(name);
+    if (row >= 0 && target->model()->isFolder(row)) {
+        const int id = int(Connection::nextId());
+        QTimer::singleShot(0, this, [this, id, shown] {
+            emit previewReady(id, {{"kind", "none"}, {"name", shown}, {"message", tr("Folders have no preview. Press Enter to open this one.")}});
+        });
+        return id;
+    }
+    const QString path = target->pathOf(name);
+    m_preview = target->connection()->run<Preview>(
+        this, [path, size](FileSystem &fs, const CancelToken &token, RequestId) { return PreviewReader::read(fs, path, size, token); },
+        [this, shown](RequestId id, const Preview &preview) {
+            static const char *const kinds[] = {"image", "text", "none", "failed"};
+            QVariantMap answer{{"kind", kinds[preview.kind]},
+                               {"name", shown},
+                               {"type", preview.type},
+                               {"text", preview.text},
+                               {"cut", preview.cut},
+                               {"message", preview.message},
+                               {"detail", preview.error.detail}};
+            if (preview.kind == Preview::Image && m_images) {
+                const QString key = QString::number(id);
+                m_images->insert(key, preview.image);
+                answer.insert("source", QStringLiteral("image://preview/") + key);
+                answer.insert("width", preview.image.width());
+                answer.insert("height", preview.image.height());
+            }
+            emit previewReady(int(id), answer);
+        });
+    return int(m_preview.id);
+}
+
+void Backend::endPreview() {
+    m_preview.token.cancel();
 }
 
 // "%Ln bytes" counts in an int: past 2 GiB the plural form is chosen by the
@@ -936,6 +1114,66 @@ void Backend::transfer(int side, const QStringList &names) {
         items << TransferEngine::Item{name, entry.type == FileEntry::Folder, entry.size, entry.modified};
     }
     m_transfers->add(from->source(), from->path(), items, to->source(), to->path());
+}
+
+void Backend::dropUrls(int side, const QList<QUrl> &urls) {
+    QStringList paths;
+    for (const QUrl &url : urls)
+        if (url.isLocalFile())
+            paths << QDir::cleanPath(url.toLocalFile());
+    if (paths.isEmpty()) {
+        emit notice(tr("Airlift takes files from this computer only."), true, {});
+        return;
+    }
+    Pane *to = pane(side);
+    if (to->path().isEmpty() || to->failed()) {
+        emit notice(tr("Open a folder in this pane to drop files into it."), true, {});
+        return;
+    }
+    const QString dest = to->source(), destFolder = to->path();
+    // Each item as it is now, read off the window's thread.
+    m_local.run<QList<QPair<QString, FileEntry>>>(
+        this,
+        [paths](FileSystem &fs, const CancelToken &token, RequestId) {
+            QList<QPair<QString, FileEntry>> found;
+            for (const QString &path : paths) {
+                FileEntry entry;
+                if (!fs.stat(path, entry, token).failed())
+                    found << qMakePair(path, entry);
+            }
+            return found;
+        },
+        [this, dest, destFolder](RequestId, const QList<QPair<QString, FileEntry>> &found) {
+            // One batch per folder the items came from, in the order dropped.
+            QStringList folders;
+            QHash<QString, QList<TransferEngine::Item>> items;
+            for (const auto &[path, entry] : found) {
+                const QString folder = Paths::parent(path);
+                // Dropped back where it came from: nothing to do.
+                if (dest.isEmpty() && folder == destFolder)
+                    continue;
+                if (entry.isFolder() && dest.isEmpty() && (destFolder == path || destFolder.startsWith(path + '/'))) {
+                    emit notice(tr("%1 can't be sent into itself.").arg(FileEntry::visibleName(entry.name)), true, {});
+                    return;
+                }
+                if (entry.type == FileEntry::Special)
+                    continue;
+                if (!folders.contains(folder))
+                    folders << folder;
+                items[folder] << TransferEngine::Item{Paths::name(path), entry.type == FileEntry::Folder, entry.size, entry.modified};
+            }
+            for (const QString &folder : std::as_const(folders))
+                m_transfers->add(QString(), folder, items.value(folder), dest, destFolder);
+        });
+}
+
+QStringList Backend::dragUrls(int side) {
+    if (pane(side)->remote())
+        return {};
+    QStringList urls;
+    for (const QString &name : pane(side)->selection())
+        urls << QString::fromUtf8(QUrl::fromLocalFile(pane(side)->pathOf(name)).toEncoded());
+    return urls;
 }
 
 // org.freedesktop.Notifications, without waiting for an answer.

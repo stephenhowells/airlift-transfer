@@ -71,6 +71,7 @@ public:
     Q_INVOKABLE int find(const QString &name) const;
     Q_INVOKABLE QString nameAt(int row) const { return row >= 0 && row < m_rows.size() ? m_rows[row].name : QString(); }
     Q_INVOKABLE bool isFolder(int row) const { return row >= 0 && row < m_rows.size() && m_rows[row].isFolder(); }
+    Q_INVOKABLE double sizeAt(int row) const { return row >= 0 && row < m_rows.size() ? double(m_rows[row].size) : 0; }
     // Permission bits (07777), for the permissions dialog.
     Q_INVOKABLE int modeAt(int row) const { return row >= 0 && row < m_rows.size() ? int(m_rows[row].mode) : 0; }
 

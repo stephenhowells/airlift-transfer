@@ -87,6 +87,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("wheelClock", &wheelClock);
     engine.rootContext()->setContextProperty("paneSwipe", &paneSwipe);
+    engine.addImageProvider("preview", backend.takePreviewImages());
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

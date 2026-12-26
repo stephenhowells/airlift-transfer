@@ -483,6 +483,28 @@ Item {
                 color: theme.quiet(0.55, row.surface)
             }
 
+            // Local files drag out to other apps, and to the other pane, as
+            // file:// addresses. A server's can't: out of scope (brief, 1).
+            Drag.dragType: Drag.Automatic
+            Drag.supportedActions: Qt.CopyAction
+            DragHandler {
+                objectName: "rowDrag"
+                enabled: !view.pane.remote
+                target: null
+                onActiveChanged: {
+                    if (!active)
+                        return
+                    view.activated()
+                    // A marked row takes the marks with it; otherwise just itself.
+                    if (!row.marked) {
+                        view.pane.clearMarks()
+                        view.pane.currentIndex = row.index
+                    }
+                    row.Drag.mimeData = { "text/uri-list": backend.dragUrls(view.side).join("\r\n") }
+                    row.Drag.active = true
+                }
+            }
+
             HoverHandler { id: hover }
             TapHandler {
                 acceptedButtons: Qt.LeftButton
@@ -517,6 +539,33 @@ Item {
     }
 
     WheelScroll { flickable: list; notch: view.rowHeight * 3 }
+
+    // Files dropped here from another app, or the other pane, are sent to
+    // the folder shown; a quiet outline says where they will go.
+    DropArea {
+        id: drop
+        objectName: "dropArea"
+        anchors.fill: parent
+        keys: ["text/uri-list"]
+        onEntered: (drag) => { drag.accepted = drag.hasUrls && view.pane.path !== "" }
+        onDropped: (drop) => {
+            view.activated()
+            backend.dropUrls(view.side, drop.urls)
+            drop.accept(Qt.CopyAction)
+        }
+    }
+    Rectangle {
+        objectName: "dropOutline"
+        anchors.fill: list
+        anchors.leftMargin: 6
+        anchors.rightMargin: 6
+        radius: theme.corner
+        color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0)
+        border.width: 2
+        border.color: theme.accent
+        opacity: drop.containsDrag ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+    }
 
     // The empty state is a sentence, never a blank pane, and a folder that
     // can't be shown says why and what to do.

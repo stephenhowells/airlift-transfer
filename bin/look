@@ -341,6 +341,47 @@ read_only() {
     mkdir -p "$1/Documents/Shared"
     chmod 555 "$1/Documents/Shared"
 }
+# Preview and batch rename: a few photos (one drawn, a sunset over the
+# sea), and a project with real code in it.
+photos() {
+    mkdir -p "$1/Pictures/Lisbon"
+    python3 -I - "$1/Pictures/Lisbon/IMG_0412.png" <<'PY'
+import struct, sys, zlib
+w, h = 1500, 1000
+rows = []
+for y in range(h):
+    t = y / h
+    sea = y > h * 0.62
+    row = bytearray(b"\0")
+    for x in range(w):
+        dx, dy = x - w * 0.62, y - h * 0.55
+        if not sea and dx * dx + dy * dy < (h * 0.12) ** 2:
+            r, g, b = 255, 214, 140
+        elif sea:
+            s = (y - h * 0.62) / (h * 0.38)
+            glow = max(0.0, 1 - abs(dx) / (w * 0.18)) * (1 - s)
+            r, g, b = int(40 + 180 * glow), int(52 + 120 * glow), int(92 + 40 * glow - 30 * s)
+        else:
+            r, g, b = int(250 - 60 * t), int(140 - 70 * t), int(90 + 60 * t)
+        row += bytes((r, g, b))
+    rows.append(bytes(row))
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+png += chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
+open(sys.argv[1], "wb").write(png)
+PY
+    for n in 0413 0415 0418; do cp "$1/Pictures/Lisbon/IMG_0412.png" "$1/Pictures/Lisbon/IMG_$n.png"; done
+    head -c 2411000 /dev/zero > "$1/Pictures/Lisbon/DSC_9921.JPG"
+    head -c 380000 /dev/zero > "$1/Pictures/Lisbon/screenshot.png"
+    touch -d '2026-12-21 19:02' "$1/Pictures/Lisbon/"*
+    mkdir -p "$1/Projects/airlift/src"
+    cp "$root/src/transferengine.h" "$root/src/editsessions.cpp" "$1/Projects/airlift/src/"
+}
+photos_clash() {
+    photos "$1"
+    head -c 900000 /dev/zero > "$1/Pictures/Lisbon/Lisbon_0415.png"
+}
 
 wanted=("$@")
 shot dark 1280x800 "J J"
@@ -391,3 +432,9 @@ shot new-ftp-plain 1280x800 "N Shift+Tab Shift+Tab Shift+Tab Space Tab Tab Tab T
 shot edit-ftp 1280x800 "O Down Down Down Return" "" "" with_ftp
 shot ftp-sent 1280x800 "End T" "" "" with_ftp
 shot ftp-sent-tile 640x460 "End T" "" "" with_ftp
+shot preview-image 1280x800 "J Space" Pictures/Lisbon Downloads photos
+shot preview-text 1280x800 "J Space" Projects/airlift/src Downloads photos
+shot preview-tile 640x460 "J Space" Projects/airlift/src Downloads photos
+shot batch-rename 1280x800 "Ctrl+A F2 I M G Tab L i s b o n" Pictures/Lisbon Downloads photos
+shot batch-rename-clash 1280x800 "Ctrl+A F2 I M G Tab L i s b o n" Pictures/Lisbon Downloads photos_clash
+shot batch-rename-tile 640x460 "Ctrl+A F2 I M G Tab L i s b o n Tab Tab Tab 1" Pictures/Lisbon Downloads photos

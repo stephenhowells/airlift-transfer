@@ -21,11 +21,13 @@
 #include <unistd.h>
 
 #include "backend.h"
+#include "batchrename.h"
 #include "connection.h"
 #include "fakefilesystem.h"
 #include "filelistmodel.h"
 #include "localfilesystem.h"
 #include "pane.h"
+#include "preview.h"
 #include "processsetup.h"
 #include "secretstore.h"
 #include "singleinstance.h"
@@ -327,7 +329,8 @@ std::unique_ptr<Backend> headlessBackend(const QString &home) {
     ssh.settings.identityAgent = home + "/.ssh/no-agent";
     ssh.secrets = std::make_shared<MemorySecretStore>();
     return std::make_unique<Backend>(
-        Backend::Folders{home + "/.config/airlift-transfer", home + "/.local/state/airlift-transfer", home}, ssh);
+        Backend::Folders{home + "/.config/airlift-transfer", home + "/.local/state/airlift-transfer", home, home + "/.cache/airlift-transfer"},
+        ssh);
 }
 
 // The first half of the kill-and-restart gate, in a process of its own:
@@ -364,7 +367,7 @@ struct Window {
     WheelClock wheelClock;
     QQmlApplicationEngine engine;
     QStringList warnings;
-    QStringList opened;
+    QStringList opened, edited;
     QQuickWindow *window = nullptr;
 
     // SSH reads the temp home's .ssh and keeps secrets in memory, unless
@@ -379,10 +382,15 @@ struct Window {
         if (!ssh.secrets)
             ssh.secrets = std::make_shared<MemorySecretStore>();
         backend = std::make_unique<Backend>(Backend::Folders{dir.filePath(".config/airlift-transfer"),
-                                                             dir.filePath(".local/state/airlift-transfer"), dir.path()},
+                                                             dir.filePath(".local/state/airlift-transfer"), dir.path(),
+                                                             dir.filePath(".cache/airlift-transfer")},
                                             ssh);
         backend->opener = [this](const QUrl &url) {
             opened << url.toLocalFile();
+            return true;
+        };
+        backend->editor = [this](const QString &path) {
+            edited << path;
             return true;
         };
         QCoreApplication::installTranslator(&translator);
@@ -395,6 +403,7 @@ struct Window {
         engine.rootContext()->setContextProperty("backend", backend.get());
         engine.rootContext()->setContextProperty("paneSwipe", &paneSwipe);
         engine.rootContext()->setContextProperty("wheelClock", &wheelClock);
+        engine.addImageProvider("preview", backend->takePreviewImages());
         engine.load(QUrl("qrc:/Main.qml"));
         if (engine.rootObjects().isEmpty())
             return;
@@ -904,6 +913,512 @@ private slots:
         QTest::keyClick(window, Qt::Key_Z);
         QTRY_VERIFY(QFile::exists(dir.filePath("Code/site/index.html")) && QFile::exists(dir.filePath("Code/site/notes.md")));
         QTRY_COMPARE(left->model()->rowCount(), 5);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Each rule changes the part of the name it should: find and replace
+    // the whole name, case, prefix and suffix the name before its
+    // extension (a folder's or dotfile's name is all name), numbers padded
+    // to the widest, in the order given.
+    void batchRenameRulesChangeTheRightPart() {
+        const auto to = [](const QList<RenameItem> &items, const RenameRules &rules) {
+            QStringList names;
+            for (const RenameRow &row : BatchRename::plan(items, rules, {}))
+                names << row.to;
+            return names;
+        };
+        RenameRules upper;
+        upper.letterCase = RenameRules::Upper;
+        QCOMPARE(to({{"report.final.pdf", false}, {"v1.2", true}}, upper), QStringList({"REPORT.FINAL.pdf", "V1.2"}));
+        RenameRules suffix;
+        suffix.suffix = " old";
+        QCOMPARE(to({{"v1.2", true}, {".bashrc", false}, {"a.tar.gz", false}}, suffix),
+                 QStringList({"v1.2 old", ".bashrc old", "a.tar old.gz"}));
+        RenameRules title;
+        title.letterCase = RenameRules::Title;
+        QCOMPARE(to({{"MY_holiday-photo.JPG", false}}, title), QStringList({"My_Holiday-Photo.JPG"}));
+        RenameRules extension;
+        extension.find = ".JPEG";
+        extension.replace = ".jpg";
+        QCOMPARE(to({{"cat.jpeg", false}, {"dog.JPEG", false}}, extension), QStringList({"cat.jpg", "dog.jpg"}));
+        RenameRules numbered;
+        numbered.prefix = "Trip ";
+        numbered.numberFrom = 9;
+        QCOMPARE(to({{"c.png", false}, {"a.png", false}, {"b.png", false}}, numbered),
+                 QStringList({"Trip c 09.png", "Trip a 10.png", "Trip b 11.png"}));
+        // Replaced with nothing, the number is the whole name.
+        RenameRules bare;
+        bare.find = "IMG_";
+        bare.numberFrom = 1;
+        QCOMPARE(to({{"IMG_.jpg", false}, {"img_.jpg", false}}, bare), QStringList({"1.jpg", "2.jpg"}));
+    }
+
+    // A name two items would share, or one already in the folder, blocks
+    // the batch; a name an item is leaving doesn't.
+    void batchRenameBlocksEveryCollision() {
+        RenameRules lower;
+        lower.letterCase = RenameRules::Lower;
+        const QList<RenameRow> clash = BatchRename::plan({{"Notes.md", false}, {"NOTES.md", false}, {"Todo.md", false}}, lower, {"todo.md"});
+        QVERIFY(!clash[0].problem.isEmpty());
+        QVERIFY(!clash[1].problem.isEmpty());
+        QCOMPARE(clash[2].problem, QString("This folder already has an item with this name."));
+        // "a" becomes "a a" while "a a" becomes "a a a a": a chain, not a clash.
+        RenameRules grow;
+        grow.find = "a";
+        grow.replace = "a a";
+        const QList<RenameRow> chain = BatchRename::plan({{"a", false}, {"a a", false}}, grow, {"b"});
+        QCOMPARE(chain[0].to, QString("a a"));
+        QCOMPARE(chain[1].to, QString("a a a a"));
+        QVERIFY(chain[0].problem.isEmpty() && chain[1].problem.isEmpty());
+        // An unchanged item keeps its name, which no other may take.
+        RenameRules strip;
+        strip.find = "-copy";
+        const QList<RenameRow> kept = BatchRename::plan({{"x.txt", false}, {"x-copy.txt", false}}, strip, {});
+        QVERIFY(kept[0].problem.isEmpty());
+        QVERIFY(!kept[1].problem.isEmpty());
+        // A slash would move it elsewhere.
+        RenameRules slash;
+        slash.prefix = "a/";
+        QCOMPARE(BatchRename::plan({{"x", false}}, slash, {}).first().problem, QString("A name can't contain a slash."));
+    }
+
+    // Whatever the moves, no step lands on a name still held, and every
+    // item ends where it was meant to: run on a pretend folder.
+    void batchRenameStepsNeverNeedToReplace() {
+        const QList<QList<QPair<QString, QString>>> cases{
+            {{"a", "b"}, {"b", "a"}},
+            {{"a", "b"}, {"b", "c"}, {"c", "d"}},
+            {{"1", "2"}, {"2", "3"}, {"3", "1"}, {"x", "y"}},
+            {{"a", "b"}, {"b", "a"}, {"c", "d"}, {"d", "c"}, {"e", "e"}},
+        };
+        for (const auto &moves : cases) {
+            QHash<QString, QString> folder; // name -> which item it is
+            for (const auto &move : moves)
+                folder.insert(move.first, move.first);
+            for (const auto &[from, to] : BatchRename::steps(moves, "t1")) {
+                QVERIFY2(folder.contains(from), qPrintable(from));
+                QVERIFY2(!folder.contains(to), qPrintable(to + " is taken"));
+                folder.insert(to, folder.take(from));
+            }
+            for (const auto &move : moves)
+                QCOMPARE(folder.value(move.second), move.first);
+            QCOMPARE(folder.size(), moves.size());
+        }
+    }
+
+    // F2 with several selected: the list shows each name before and after
+    // as the rules are typed, a clash blocks Rename, and Return renames
+    // them all on disk, one name freed before another takes it; Z puts
+    // every one back.
+    void windowRenamesSeveralAtOnce() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        const QString folder = dir.filePath("Shots");
+        QDir().mkpath(folder);
+        for (const QString &name : QStringList{"a.png", "aa.png", "b.png", "taken.png"})
+            QVERIFY(write(folder + '/' + name, name.toUtf8()));
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left();
+        left->open(folder);
+        QTRY_COMPARE(left->model()->rowCount(), 4);
+        for (const QString &name : QStringList{"a.png", "aa.png", "b.png"}) {
+            left->setCurrentIndex(left->model()->find(name));
+            QTest::keyClick(window, Qt::Key_X);
+        }
+        QTest::keyClick(window, Qt::Key_F2);
+        auto *dialog = w.popup("batchRename");
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QCOMPARE(dialog->property("title").toString(), QString("Rename 3 items"));
+        auto *button = dialog->findChild<QObject *>("renameButton");
+        QVERIFY(!button->property("enabled").toBool());
+
+        // "b" to "taken" clashes with an item left out.
+        typeText(window, "b");
+        QTest::keyClick(window, Qt::Key_Tab);
+        typeText(window, "taken");
+        QTRY_COMPARE(dialog->property("problems").toInt(), 1);
+        QVERIFY(!button->property("enabled").toBool());
+        auto *summary = dialog->findChild<QObject *>("renameSummary");
+        QCOMPARE(summary->property("text").toString(), QString("1 name can't be used."));
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(dialog->property("visible").toBool());
+
+        // "a" to "aa": "a.png", listed first, wants "aa.png", which must
+        // move on first. "b" stays.
+        dialog->findChild<QObject *>("findField")->setProperty("text", "a");
+        dialog->findChild<QObject *>("replaceField")->setProperty("text", "aa");
+        QMetaObject::invokeMethod(dialog, "refresh");
+        QTRY_COMPARE(dialog->property("problems").toInt(), 0);
+        QCOMPARE(dialog->property("changes").toInt(), 2);
+        QHash<QString, QString> planned;
+        for (const QVariant &row : dialog->property("rows").toList())
+            planned.insert(row.toMap().value("from").toString(), row.toMap().value("to").toString());
+        QCOMPARE(planned.value("a.png"), QString("aa.png"));
+        QCOMPARE(planned.value("aa.png"), QString("aaaa.png"));
+        QCOMPARE(planned.value("b.png"), QString("b.png"));
+        QCOMPARE(summary->property("text").toString(), QString("2 names change."));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(QFile::exists(folder + "/aaaa.png"));
+        QFile renamed(folder + "/aa.png");
+        QVERIFY(renamed.open(QIODevice::ReadOnly));
+        QCOMPARE(renamed.readAll(), QByteArray("a.png"));
+        QVERIFY(!QFile::exists(folder + "/a.png"));
+        QTRY_VERIFY(w.backend->undoable());
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(QFile::exists(folder + "/a.png"));
+        QFile back(folder + "/aa.png");
+        QVERIFY(back.open(QIODevice::ReadOnly));
+        QCOMPARE(back.readAll(), QByteArray("aa.png"));
+        QVERIFY(!QFile::exists(folder + "/aaaa.png"));
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Space reads only what it shows: a text's first 128 KB, cut at a
+    // line and never through a character; a picture whole, scaled to fit,
+    // unless it is too large to read at all; and nothing past the first
+    // bytes of anything else.
+    void aPreviewReadsOnlyABoundedPart() {
+        QTemporaryDir dir;
+        // Counts what each read takes from the disk.
+        struct Counting : LocalFileSystem {
+            qint64 read = 0;
+            struct Stream : ReadStream {
+                std::unique_ptr<ReadStream> inner;
+                qint64 *count;
+                qint64 read(char *buffer, qint64 size, FsError &error, const CancelToken &token) override {
+                    const qint64 got = inner->read(buffer, size, error, token);
+                    *count += std::max<qint64>(got, 0);
+                    return got;
+                }
+            };
+            FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream, const CancelToken &token) override {
+                auto counted = std::make_unique<Stream>();
+                counted->count = &read;
+                const FsError error = LocalFileSystem::openRead(path, offset, counted->inner, token);
+                stream = std::move(counted);
+                return error;
+            }
+        };
+        const auto look = [&](const QString &name, qint64 &read) {
+            Counting fs;
+            const Preview preview = PreviewReader::read(fs, dir.filePath(name), QFileInfo(dir.filePath(name)).size(), {});
+            read = fs.read;
+            return preview;
+        };
+        qint64 read = 0;
+
+        QByteArray lines;
+        for (int i = 0; lines.size() < 5'000'000; ++i)
+            lines += "line " + QByteArray::number(i) + " of a long log\n";
+        QVERIFY(write(dir.filePath("server.log"), lines));
+        Preview text = look("server.log", read);
+        QCOMPARE(text.kind, Preview::Text);
+        QVERIFY(text.cut);
+        QVERIFY(text.text.startsWith("line 0 of a long log\nline 1 "));
+        QVERIFY(text.text.endsWith("of a long log\n"));
+        QVERIFY(text.text.size() <= PreviewReader::TextLimit);
+        QVERIFY2(read <= PreviewReader::TextLimit + 1, qPrintable(QString::number(read)));
+
+        // One line, so the cut falls inside a two-byte character.
+        QByteArray accents = "a";
+        while (accents.size() < 300'000)
+            accents += "é";
+        QVERIFY(write(dir.filePath("accents.txt"), accents));
+        text = look("accents.txt", read);
+        QCOMPARE(text.kind, Preview::Text);
+        QVERIFY(text.cut);
+        QVERIFY(!text.text.contains(QChar(0xFFFD)));
+        QVERIFY(text.text.endsWith(QString::fromUtf8("éé")));
+
+        // Code with a type of its own is still text; a file with NULs isn't.
+        QVERIFY(write(dir.filePath("app.json"), "{\"name\": \"airlift\"}\n"));
+        QCOMPARE(look("app.json", read).kind, Preview::Text);
+        QVERIFY(write(dir.filePath("blob.bin"), noise(1'000'000, 7)));
+        const Preview binary = look("blob.bin", read);
+        QCOMPARE(binary.kind, Preview::None);
+        QCOMPARE(binary.message, QString("Airlift can't preview this kind of file."));
+        QVERIFY(read <= 4096);
+        QVERIFY(write(dir.filePath("empty.txt"), ""));
+        QCOMPARE(look("empty.txt", read).message, QString("This file is empty."));
+
+        QImage wide(3000, 1500, QImage::Format_RGB32);
+        wide.fill(Qt::darkCyan);
+        QVERIFY(wide.save(dir.filePath("wide.png")));
+        const Preview picture = look("wide.png", read);
+        QCOMPARE(picture.kind, Preview::Image);
+        QCOMPARE(picture.image.size(), QSize(2048, 1024));
+        QCOMPARE(picture.type, QString("PNG image"));
+
+        // Too large to decode: only enough is read to know it's a picture.
+        QFile huge(dir.filePath("huge.png"));
+        QVERIFY(huge.open(QIODevice::WriteOnly));
+        QFile small(dir.filePath("wide.png"));
+        QVERIFY(small.open(QIODevice::ReadOnly));
+        huge.write(small.readAll());
+        huge.resize(PreviewReader::ImageLimit + 1);
+        huge.close();
+        const Preview tooLarge = look("huge.png", read);
+        QCOMPARE(tooLarge.kind, Preview::None);
+        QCOMPARE(tooLarge.message, QString("This picture is too large to preview."));
+        QVERIFY(read <= 4096);
+
+        // A damaged picture says so, rather than showing nothing.
+        QFile whole(dir.filePath("wide.png"));
+        QVERIFY(whole.open(QIODevice::ReadOnly));
+        QVERIFY(write(dir.filePath("broken.png"), whole.read(200)));
+        QCOMPARE(look("broken.png", read).message,
+                 QString("This picture can't be read. It may be damaged, or in a form Airlift doesn't know."));
+    }
+
+    // Space shows the file the keyboard is on, J moves on to the next
+    // and shows it, a folder says to open it, and Space closes.
+    void windowPreviewsWithSpace() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        const QString folder = dir.filePath("Look");
+        QDir().mkpath(folder + "/album");
+        QImage photo(1200, 800, QImage::Format_RGB32);
+        photo.fill(Qt::darkMagenta);
+        QVERIFY(photo.save(folder + "/beach.png"));
+        QVERIFY(write(folder + "/notes.md", "# Notes\n\nPack the <b>camera</b>.\n"));
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left();
+        left->open(folder);
+        QTRY_COMPARE(left->model()->rowCount(), 3);
+        left->setCurrentIndex(left->model()->find("beach.png"));
+        QTest::keyClick(window, Qt::Key_Space);
+        auto *preview = w.popup("preview");
+        QTRY_VERIFY(preview->property("visible").toBool());
+        QTRY_COMPARE(preview->property("shown").toMap().value("kind").toString(), QString("image"));
+        auto *content = preview->property("contentItem").value<QQuickItem *>();
+        auto *image = item(content, "previewImage");
+        QTRY_COMPARE(image->property("status").toInt(), 1); // Image.Ready
+        QVERIFY(image->width() > 100);
+        const QString detail = item(content, "previewDetail")->property("text").toString();
+        QVERIFY2(detail.startsWith("PNG image  ·  ") && detail.endsWith("B  ·  1200 × 800"), qPrintable(detail));
+
+        // J: on to notes.md, shown as text, its markup as written.
+        QTest::keyClick(window, Qt::Key_J);
+        QTRY_COMPARE(preview->property("shown").toMap().value("kind").toString(), QString("text"));
+        QCOMPARE(left->model()->nameAt(left->currentIndex()), QString("notes.md"));
+        QCOMPARE(item(content, "previewName")->property("text").toString().mid(1), QString("notes.md"));
+        QCOMPARE(item(content, "previewText")->property("text").toString(), QString("# Notes\n\nPack the <b>camera</b>.\n"));
+        QVERIFY(!image->isVisible());
+
+        // K twice: back past the picture to the folder.
+        QTest::keyClick(window, Qt::Key_K);
+        QTest::keyClick(window, Qt::Key_K);
+        QTRY_COMPARE(left->model()->nameAt(left->currentIndex()), QString("album"));
+        QTRY_COMPARE(item(content, "previewMessage")->property("text").toString(),
+                     QString("Folders have no preview. Press Enter to open this one."));
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_VERIFY(!preview->property("visible").toBool());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // E on a server's file opens a private copy; a save written into it
+    // and one that replaces it are both sent back; a file someone changed
+    // on the server meanwhile is asked about before it is written over;
+    // and the copy goes when Airlift does. A local file opens as it is.
+    void windowEditsAServerFileAndSendsEachSave() {
+        if (!QFile::exists("/usr/sbin/sshd"))
+            QSKIP("OpenSSH's sshd isn't installed.");
+        qunsetenv("SSH_AUTH_SOCK");
+        Sshd sshd;
+        sshd.authorize(sshd.makeKey("id_ed25519"));
+        QFile::copy(sshd.path("id_ed25519"), sshd.clientDir() + "/id_ed25519");
+        const QString remote = sshd.path("site");
+        QDir().mkpath(remote);
+        QVERIFY(write(remote + "/notes.md", "first\n"));
+        QVERIFY(sshd.start());
+        const auto onServer = [&] {
+            QFile file(remote + "/notes.md");
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray("(missing)");
+        };
+
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        Backend::Ssh ssh;
+        ssh.settings.sshDir = sshd.clientDir();
+        ssh.settings.timeoutSeconds = 5;
+        QString copy;
+        {
+            Window w(dir, ssh);
+            QVERIFY(w.window);
+            QQuickWindow *window = w.window;
+            w.backend->edits()->setPause(150);
+            Pane *left = w.backend->left();
+            QTRY_COMPARE(left->model()->rowCount(), 3);
+
+            // Here, E opens the file itself; a folder isn't edited.
+            QTest::keyClick(window, Qt::Key_E);
+            left->open(dir.filePath("Code/site"));
+            QTRY_COMPARE(left->model()->rowCount(), 4);
+            left->setCurrentIndex(left->model()->find("notes.md"));
+            QTest::keyClick(window, Qt::Key_E);
+            QTRY_COMPARE(w.edited, QStringList{dir.filePath("Code/site/notes.md")});
+            w.edited.clear();
+
+            const QString id = w.backend->saveServer({{"host", "127.0.0.1"}, {"port", QString::number(sshd.port())},
+                                                      {"user", Sshd::user()}, {"name", "web-01"}, {"path", remote}})
+                                   .value("id")
+                                   .toString();
+            QVERIFY(!id.isEmpty());
+            w.backend->openServer(0, id);
+            auto *signIn = w.popup("signIn");
+            QTRY_VERIFY(signIn->property("visible").toBool());
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_VERIFY(!signIn->property("visible").toBool());
+            QTRY_COMPARE(left->path(), remote);
+            QTRY_COMPARE(left->model()->rowCount(), 1);
+            left->setCurrentIndex(0);
+            QTest::keyClick(window, Qt::Key_E);
+            QTRY_COMPARE(w.edited.size(), 1);
+            copy = w.edited.first();
+            QVERIFY2(copy.startsWith(dir.filePath(".cache/airlift-transfer/edit/")), qPrintable(copy));
+            QVERIFY(copy.endsWith("/notes.md"));
+            QCOMPARE(QFileInfo(QFileInfo(copy).path()).permissions() & 0x0777, QFileDevice::ReadUser | QFileDevice::WriteUser | QFileDevice::ExeUser);
+            QFile opened(copy);
+            QVERIFY(opened.open(QIODevice::ReadOnly));
+            QCOMPARE(opened.readAll(), QByteArray("first\n"));
+
+            // Saved in place.
+            QVERIFY(write(copy, "second\n"));
+            QTRY_COMPARE(onServer(), QByteArray("second\n"));
+            auto *toastText = item(window->contentItem(), "toastText");
+            QTRY_COMPARE(toastText->property("text").toString(), QString("Saved notes.md to web-01."));
+
+            // Saved the way many editors do: a new file renamed over it.
+            auto *toast = item(window->contentItem(), "toast");
+            toast->setProperty("shown", false);
+            QVERIFY(write(copy + ".swp", "third\n"));
+            QVERIFY(::rename(QFile::encodeName(copy + ".swp").constData(), QFile::encodeName(copy).constData()) == 0);
+            QTRY_COMPARE(onServer(), QByteArray("third\n"));
+            QTRY_VERIFY(toast->property("shown").toBool());
+
+            // Someone else changes it on the server; the next save asks first.
+            QSignalSpy asked(w.backend->edits(), &EditSessions::changedOnServer);
+            QVERIFY(write(remote + "/notes.md", "theirs\n"));
+            QVERIFY(write(copy, "fourth\n"));
+            QTRY_COMPARE(asked.size(), 1);
+            auto *confirm = w.popup("confirm");
+            QTRY_VERIFY(confirm->property("visible").toBool());
+            QCOMPARE(confirm->property("title").toString(), QString("notes.md changed on web-01"));
+            QCOMPARE(onServer(), QByteArray("theirs\n"));
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_COMPARE(onServer(), QByteArray("fourth\n"));
+            QTRY_VERIFY(!confirm->property("visible").toBool());
+
+            // E again opens the same copy, not another download.
+            QTest::keyClick(window, Qt::Key_E);
+            QTRY_COMPARE(w.edited.size(), 2);
+            QCOMPARE(w.edited.last(), copy);
+            QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+        }
+        // Every save reached the server, so the copy is gone.
+        QVERIFY(!QFile::exists(copy));
+        QVERIFY(!QFileInfo::exists(QFileInfo(copy).path()));
+    }
+
+    // Files dropped on a pane from another app are sent into its folder,
+    // folders with everything in them, with an outline while they hover;
+    // a drop of addresses from elsewhere says Airlift can't take them, and
+    // one back where it came from does nothing. A drag out carries the
+    // selection as file:// addresses.
+    void windowTakesDroppedFilesAndDragsThemOut() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        const QString elsewhere = dir.filePath("Elsewhere");
+        QDir().mkpath(elsewhere + "/album");
+        QVERIFY(write(elsewhere + "/50% off.txt", "half\n"));
+        QVERIFY(write(elsewhere + "/album/one.jpg", "jpeg\n"));
+        Window w(dir);
+        QVERIFY(w.window);
+        QQuickWindow *window = w.window;
+        Pane *left = w.backend->left(), *right = w.backend->right();
+        left->open(dir.filePath("Code/site"));
+        right->open(dir.filePath("Downloads"));
+        QTRY_COMPARE(left->model()->rowCount(), 4);
+        QTRY_COMPARE(right->model()->rowCount(), 1);
+
+        auto *rightPane = item(window->contentItem(), "rightPane");
+        const QPoint over = rightPane->mapToScene(QPointF(rightPane->width() / 2, rightPane->height() / 2)).toPoint();
+        const auto dropAt = [&](const QList<QUrl> &urls, const QPoint &at, bool release = true) {
+            QMimeData data;
+            data.setUrls(urls);
+            QDragEnterEvent enter(at, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(window, &enter);
+            QDragMoveEvent move(at, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(window, &move);
+            if (!release)
+                return move.isAccepted();
+            QDropEvent dropped(at, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(window, &dropped);
+            return dropped.isAccepted();
+        };
+
+        // Hovering shows where they'll go; leaving takes the outline away.
+        auto *outline = item(rightPane, "dropOutline");
+        QVERIFY(dropAt({QUrl::fromLocalFile(elsewhere + "/50% off.txt")}, over, false));
+        QTRY_COMPARE(outline->property("opacity").toReal(), 1.0);
+        QDragLeaveEvent leave;
+        QCoreApplication::sendEvent(window, &leave);
+        QTRY_COMPARE(outline->property("opacity").toReal(), 0.0);
+
+        QVERIFY(dropAt({QUrl::fromLocalFile(elsewhere + "/50% off.txt"), QUrl::fromLocalFile(elsewhere + "/album")}, over));
+        QTRY_VERIFY(QFile::exists(dir.filePath("Downloads/album/one.jpg")));
+        QTRY_VERIFY(QFile::exists(dir.filePath("Downloads/50% off.txt")));
+        QFile landed(dir.filePath("Downloads/50% off.txt"));
+        QVERIFY(landed.open(QIODevice::ReadOnly));
+        QCOMPARE(landed.readAll(), QByteArray("half\n"));
+        // The pane that took them has the keyboard.
+        QCOMPARE(window->property("side").toInt(), 1);
+        QVERIFY(QFile::exists(elsewhere + "/50% off.txt"));
+        QTRY_VERIFY(!w.backend->transfers()->active());
+
+        // Web addresses aren't files here.
+        QVERIFY(dropAt({QUrl("https://example.com/report.pdf")}, over));
+        QTRY_COMPARE(item(window->contentItem(), "toastText")->property("text").toString(),
+                     QString("Airlift takes files from this computer only."));
+
+        // Dropped back on its own folder: nothing moves.
+        auto *leftPane = item(window->contentItem(), "leftPane");
+        const QPoint onLeft = leftPane->mapToScene(QPointF(leftPane->width() / 2, leftPane->height() / 2)).toPoint();
+        QVERIFY(dropAt({QUrl::fromLocalFile(dir.filePath("Code/site/notes.md"))}, onLeft));
+        QTest::qWait(200);
+        QCOMPARE(w.backend->transfers()->rowCount(), 0);
+        QVERIFY(!QFile::exists(dir.filePath("Code/site/notes (2).md")));
+
+        // A drag out carries the marked rows, encoded for text/uri-list.
+        left->setCurrentIndex(left->model()->find("index.html"));
+        left->toggleMark(left->currentIndex());
+        left->toggleMark(left->model()->find("notes.md"));
+        QStringList carried = w.backend->dragUrls(0);
+        carried.sort();
+        QCOMPARE(carried, QStringList({QUrl::fromLocalFile(dir.filePath("Code/site/index.html")).toEncoded(),
+                                       QUrl::fromLocalFile(dir.filePath("Code/site/notes.md")).toEncoded()}));
+        // Dragging a row that isn't marked takes it alone, rather than
+        // scrolling the list.
+        auto *list = item(leftPane, "fileList");
+        const int row = left->model()->find("src");
+        QQuickItem *srcRow = nullptr;
+        QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, srcRow), Q_ARG(int, row));
+        QVERIFY(srcRow);
+        const qreal top = list->property("contentY").toReal();
+        const QPoint grab = srcRow->mapToScene(QPointF(srcRow->width() / 3, srcRow->height() / 2)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, grab);
+        for (int step = 1; step <= 6; ++step)
+            QTest::mouseMove(window, grab + QPoint(step * 8, step * 6));
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, grab + QPoint(48, 36));
+        QTRY_COMPARE(left->currentIndex(), row);
+        QCOMPARE(left->model()->markedCount(), 0);
+        QCOMPARE(list->property("contentY").toReal(), top);
+        QCOMPARE(QStringList(w.backend->dragUrls(0)), QStringList{QString(QUrl::fromLocalFile(dir.filePath("Code/site/src")).toEncoded())});
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
@@ -1624,7 +2139,7 @@ private slots:
         Backend::Ssh ssh;
         ssh.settings.sshDir = dir.filePath(".ssh");
         ssh.secrets = secrets;
-        Backend backend(Backend::Folders{dir.filePath("config"), dir.filePath("state"), dir.path()}, ssh);
+        Backend backend(Backend::Folders{dir.filePath("config"), dir.filePath("state"), dir.path(), dir.filePath("cache")}, ssh);
         const QString id = backend
                                .saveServer({{"host", "files.example.test"},
                                             {"user", "ana"},
@@ -1681,7 +2196,7 @@ private slots:
         Backend::Ssh ssh;
         ssh.settings.sshDir = dir.filePath(".ssh");
         ssh.secrets = secrets;
-        const Backend::Folders folders{dir.filePath("config"), dir.filePath("state"), dir.path()};
+        const Backend::Folders folders{dir.filePath("config"), dir.filePath("state"), dir.path(), dir.filePath("cache")};
         QString s3, r2;
         {
             Backend backend(folders, ssh);

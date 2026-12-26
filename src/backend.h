@@ -7,9 +7,12 @@
 #include <QVariantList>
 #include <functional>
 
+#include "batchrename.h"
 #include "connection.h"
+#include "editsessions.h"
 #include "filepicker.h"
 #include "pane.h"
+#include "preview.h"
 #include "serverlibrary.h"
 #include "transferengine.h"
 
@@ -39,12 +42,14 @@ class Backend : public QObject {
     Q_PROPERTY(Prompter *prompter READ prompter CONSTANT)
     // The transfer queue, its strip and its list.
     Q_PROPERTY(TransferEngine *transfers READ transfers CONSTANT)
+    // Files on servers being edited (E), sent back on each save.
+    Q_PROPERTY(EditSessions *edits READ edits CONSTANT)
 
 public:
     // Where settings and state are kept, and the folder shown as "~"; the
     // tests pass their own.
     struct Folders {
-        QString config, state, home;
+        QString config, state, home, cache;
     };
     // Where SSH looks for keys and known hosts, and where secrets go; the
     // tests pass a folder of their own and a store in memory.
@@ -71,8 +76,15 @@ public:
     Prompter *prompter() { return m_servers.prompter(); }
     ServerLibrary *serverLibrary() { return &m_servers; }
     TransferEngine *transfers() { return m_transfers.get(); }
+    EditSessions *edits() { return m_edits.get(); }
     // Sends these items in a pane to the folder the other pane shows (T).
     Q_INVOKABLE void transfer(int side, const QStringList &names);
+    // Files dropped on a pane from another app, or the other pane: each
+    // file:// address is sent into the folder the pane shows.
+    Q_INVOKABLE void dropUrls(int side, const QList<QUrl> &urls);
+    // What a drag out of a local pane carries: the selection's file://
+    // addresses, encoded for text/uri-list. Empty on a server.
+    Q_INVOKABLE QStringList dragUrls(int side);
     // One desktop notification, for a batch that finished unwatched.
     Q_INVOKABLE void notifyDesktop(const QString &text);
     // Stops transfers, keeping them to carry on next time, and quits.
@@ -80,6 +92,12 @@ public:
 
     // Opens a file in the desktop's app for it; tests put a fake here.
     std::function<bool(const QUrl &)> opener;
+    // Opens a file in the desktop's editor (Omarchy's, else the app for
+    // its type); tests put a fake here.
+    std::function<bool(const QString &)> editor;
+    // E: the selected file in the editor. A server's is downloaded to a
+    // private copy, and each save is sent back.
+    Q_INVOKABLE void edit(int side);
 
     Q_INVOKABLE void pin(int side);
     Q_INVOKABLE void unpin(const QString &path);
@@ -110,6 +128,12 @@ public:
 
     // Each answers with answered(request, error), error empty when it worked.
     Q_INVOKABLE int rename(int side, const QString &name, const QString &newName);
+    // F2 with several items selected: the before-and-after list for these
+    // rules ({find, replace, letterCase, prefix, suffix, numberFrom}), each
+    // row {from, to, changed, problem}, in the order the pane shows them.
+    Q_INVOKABLE QVariantList planRenames(int side, const QStringList &names, const QVariantMap &rules);
+    // Renames them as planned, with Z to undo, unless any row has a problem.
+    Q_INVOKABLE void batchRename(int side, const QStringList &names, const QVariantMap &rules);
     Q_INVOKABLE int makeFolder(int side, const QString &name);
     // A folder typed in (Ctrl+L): "~", "~/Code", a path from the folder
     // shown, or a file:// address. A file opens its folder with it selected.
@@ -134,6 +158,14 @@ public:
     Q_INVOKABLE void copyPath(int side);
     Q_INVOKABLE void copyText(const QString &text);
     Q_INVOKABLE void openFile(int side, const QString &name);
+    // What Space shows of a file, answered with previewReady(request,
+    // preview): {kind: "image", "text", "none" or "failed", name, type,
+    // source (an image://preview address), text, cut, message, detail}.
+    // Asking again, or endPreview(), stops the one before.
+    Q_INVOKABLE int preview(int side, const QString &name);
+    Q_INVOKABLE void endPreview();
+    // The pictures previews show, for the QML engine, which then owns them.
+    PreviewImages *takePreviewImages() { return std::exchange(m_ownedImages, nullptr); }
     // Answers with infoReady(request, info): {name, kind, size, modified,
     // mode, owner, group, linkTarget, path, folder}, or {error, detail}.
     Q_INVOKABLE int info(int side, const QString &name);
@@ -157,6 +189,7 @@ signals:
     void undoOffered(const QString &text);
     void answered(int request, const QString &error);
     void infoReady(int request, const QVariantMap &info);
+    void previewReady(int request, const QVariantMap &preview);
     void counted(int request, qint64 items, const QString &error);
     // The link will be presigned: how long should it last?
     void linkLifetimeWanted(int side);
@@ -183,6 +216,7 @@ private:
         QString source;
     };
 
+    QList<RenameRow> renamePlan(int side, const QStringList &names, const QVariantMap &rules);
     QString expand(const QString &typed, const QString &base, const QString &home) const;
     // The connection a source's requests go to; null for a server now gone.
     Connection *connectionFor(const QString &source);
@@ -201,6 +235,7 @@ private:
     // After the servers, so it goes first: its sessions use their prompter
     // and keyring.
     std::unique_ptr<TransferEngine> m_transfers;
+    std::unique_ptr<EditSessions> m_edits;
     std::unique_ptr<FilePicker> m_picker;
     Pane *m_left = nullptr;
     Pane *m_right = nullptr;
@@ -211,5 +246,9 @@ private:
     double m_divider = 0.5;
     std::optional<Undo> m_undo;
     QTimer m_undoExpiry;
+    // Owned here until the engine takes it; the engine may then go first.
+    QPointer<PreviewImages> m_images;
+    PreviewImages *m_ownedImages = nullptr;
+    Connection::Request m_preview;
     QTimer m_stateSave;
 };

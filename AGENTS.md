@@ -31,6 +31,7 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 - Transfers: `transfer.cpp` sends one file (`runTransfer`), scans a folder (`runScan`) and owns the `TransferSlot` threads; `transferengine.cpp` is the queue the strip and panel show; `journal.cpp` keeps unfinished transfers in SQLite. Each `FileSystem` owns its safe writes through `openWrite`/`openRead` streams.
 - S3 and R2: `sigv4.cpp` signs (tested on AWS's published examples), `httpclient.cpp` wraps a curl multi handle, `s3filesystem.cpp` is the file system, its streams and its key-to-name mapping. `tests/s3_tests.cpp` runs it against `tests/fakes3.py` (started by `FakeS3` in `tests/fakes3.h`), a fake S3/R2 that checks every signature itself and injects faults through `/__fake/faults`.
 - FTP and FTPS: `ftplisting.cpp` reads MLSD and Unix/DOS LIST lines (tested on real vsftpd, ProFTPD and Pure-FTPd captures in `tests/listings/`, whose README has the script that made them), `ftpfilesystem.cpp` is the file system and its streams, one curl easy handle per request on one multi handle. `tests/ftp_tests.cpp` runs it against `tests/fakeftp.py` (started by `FakeFtp` in `tests/fakeftp.h`), a scripted FTP/FTPS server that logs every command with whether it arrived encrypted and misbehaves through `/__fake/faults`.
+- Everyday tools: `batchrename.cpp` works out a batch rename's names and the order of its steps, `preview.cpp` reads what Space shows (and serves the picture as `image://preview/…`), `editsessions.cpp` keeps each file opened with E and sends its saves back.
 - `tests/delay_proxy.py` adds a round trip for the throughput benchmark (`AIRLIFT_BENCH=1 AIRLIFT_BENCH_DELAY_MS=20 build/airlift_sftp_tests sendsAsFastAsOpenSsh`).
 
 ## Conventions
@@ -135,3 +136,9 @@ Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_
 - A file system that keeps more than one HTTP client (`S3WriteStream`'s own) registers it with the file system, so `interrupt()` reaches it.
 - A journal write that fails emits `Journal::failed` once, and the window says transfers won't carry on after a restart.
 - A leak check of the dropped-connection tests needs the ASan build (`/tmp/build-asan`, `ASAN_OPTIONS=detect_leaks=1`); the normal suite runs the same scenario without seeing leaks.
+- `QFileSystemWatcher` keeps listing a file after a save renamed a new one over it, though its watch was on the file replaced; `EditSessions::touched` removes and adds the path every time, or the next save written in place goes unseen.
+- The offscreen platform's drag is a stub: `QDrag::exec` returns at once and no drop follows. Window tests send `QDragEnterEvent`, `QDragMoveEvent` and `QDropEvent` to the window instead; a real drag to or from another app needs a compositor and isn't tested.
+- The `preview` image provider is added in `main.cpp` and in the tests' `Window` (`Backend::takePreviewImages`); a new engine without it shows no pictures.
+- A `QStringDecoder` decodes only when its result is converted to a `QString`; `hasError()` before that says nothing.
+- A picture centred with a fractional size puts `RoundedCorners` a pixel off its edge; `PreviewDialog` sizes and places it in whole pixels.
+- `Backend::Folders` has a `cache` folder (edit copies); a test that builds a `Backend` passes one in its temp folder.

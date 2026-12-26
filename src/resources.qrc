@@ -11,6 +11,9 @@
         <file alias="Field.qml">Field.qml</file>
         <file alias="ConfirmDialog.qml">ConfirmDialog.qml</file>
         <file alias="NameDialog.qml">NameDialog.qml</file>
+        <file alias="BatchRenameDialog.qml">BatchRenameDialog.qml</file>
+        <file alias="PreviewDialog.qml">PreviewDialog.qml</file>
+        <file alias="RoundedCorners.qml">RoundedCorners.qml</file>
         <file alias="PickerDialog.qml">PickerDialog.qml</file>
         <file alias="InfoDialog.qml">InfoDialog.qml</file>
         <file alias="DetailsDialog.qml">DetailsDialog.qml</file>

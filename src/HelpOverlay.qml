@@ -101,8 +101,10 @@ Popup {
                         [
                             { keys: "T", action: qsTr("Send to the other pane") },
                             { keys: "P", action: qsTr("Transfers: Space pauses, X cancels, R retries") },
+                            { keys: "Space", action: qsTr("Preview; J and K move on") },
+                            { keys: "E", action: qsTr("Edit, sending each save back") },
                             { keys: "I", action: qsTr("Info, then P for permissions") },
-                            { keys: "F2", action: qsTr("Rename") },
+                            { keys: "F2", action: qsTr("Rename; with several selected, rename them all") },
                             { keys: "Shift  N", action: qsTr("New folder") },
                             { keys: "N", action: qsTr("New server") },
                             { keys: "Del", action: qsTr("Move to the trash, or delete on a server") },
