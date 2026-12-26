@@ -656,15 +656,20 @@ class Handler(BaseHTTPRequestHandler):
     def op_DeleteObjects(self):
         root = parse_xml(self.body)
         quiet = (child_text(root, "Quiet") or "").strip().lower() == "true"
-        keys = [child_text(o, "Key") for o in root if local(o.tag) == "Object"]
-        if not keys or len(keys) > 1000:
+        objects = [(child_text(o, "Key"), child_text(o, "ETag")) for o in root if local(o.tag) == "Object"]
+        if not objects or len(objects) > 1000:
             raise S3Error(400, "MalformedXML", MALFORMED)
         out = []
         with self.fake.lock:
-            for key in keys:
+            for key, etag in objects:
                 if not key:
                     out.append("<Error>" + E("Key", key or "") + E("Code", "InvalidArgument")
                                + E("Message", "Invalid key") + "</Error>")
+                    continue
+                obj = self.fake.objects[self.bucket].get(key)
+                if etag and (obj is None or obj.etag.strip('"') != etag.strip().strip('"')):
+                    out.append("<Error>" + E("Key", key) + E("Code", "PreconditionFailed")
+                               + E("Message", "At least one of the pre-conditions you specified did not hold") + "</Error>")
                     continue
                 self.fake.objects[self.bucket].pop(key, None)
                 if not quiet:
@@ -756,7 +761,12 @@ class Handler(BaseHTTPRequestHandler):
         self.xml("CopyObjectResult", E("LastModified", iso(now)) + E("ETag", etag))
 
     def op_DeleteObject(self):
+        match = self.headers.get("If-Match")
         with self.fake.lock:
+            obj = self.fake.objects[self.bucket].get(self.key)
+            if match is not None and match.strip() != "*" and (obj is None or obj.etag.strip('"') != match.strip().strip('"')):
+                raise S3Error(412, "PreconditionFailed", "At least one of the pre-conditions you "
+                              "specified did not hold", {"Condition": "If-Match"})
             self.fake.objects[self.bucket].pop(self.key, None)
         self.reply(204)
 

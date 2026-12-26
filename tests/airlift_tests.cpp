@@ -17,6 +17,7 @@
 #include <QtTest>
 #include <cmath>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "backend.h"
@@ -25,6 +26,7 @@
 #include "filelistmodel.h"
 #include "localfilesystem.h"
 #include "pane.h"
+#include "processsetup.h"
 #include "secretstore.h"
 #include "singleinstance.h"
 #include "sshd.h"
@@ -895,6 +897,43 @@ private slots:
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
+    // A name that looks like markup is shown as it is, in the confirm
+    // dialog's title as everywhere else, never as bold text.
+    void windowShowsAMarkupNameAsItIs() {
+        QTemporaryDir dir;
+        makeHome(dir.path());
+        // No closing tag: a file name can't hold its slash.
+        const QString name = "<b>bold.txt";
+        write(dir.filePath("Code/site/" + name), "hi\n");
+        Window w(dir);
+        QVERIFY(w.window);
+        Pane *left = w.backend->left();
+        left->open(dir.filePath("Code/site"));
+        QTRY_COMPARE(left->model()->rowCount(), 5);
+        left->setCurrentIndex(left->model()->find(name));
+        QTest::keyClick(w.window, Qt::Key_Delete);
+        auto *confirm = w.popup("confirm");
+        QTRY_VERIFY(confirm->property("visible").toBool());
+        QTRY_VERIFY(confirm->property("opened").toBool());
+        // Every text on screen showing the name, the title among them.
+        int shown = 0;
+        std::function<void(QQuickItem *)> walk = [&](QQuickItem *item) {
+            if (item->isVisible() && item->inherits("QQuickText") && item->property("text").toString().contains(name)) {
+                ++shown;
+                QVERIFY2(item->property("textFormat").toInt() == Qt::PlainText,
+                         qPrintable(item->property("text").toString() + " in " + item->parentItem()->metaObject()->className()));
+            }
+            for (QQuickItem *child : item->childItems())
+                walk(child);
+        };
+        walk(w.window->contentItem());
+        QVERIFY2(shown >= 2, qPrintable(QString::number(shown)));
+        QCOMPARE(confirm->property("title").toString(), QString("Move %1 to the trash?").arg(name));
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirm->property("visible").toBool());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
     // Ctrl+L takes a path; Ctrl+P and G G go to a place by part of its name.
     void windowGoesWhereItIsTold() {
         QTemporaryDir dir;
@@ -1358,8 +1397,8 @@ private slots:
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
-    // A password typed into the server form goes to the keyring alone,
-    // never to the settings, and goes from it when the server is removed.
+    // A password typed into the server form never reaches the settings, nor
+    // the keyring before a sign-in takes it.
     void aServerPasswordGoesOnlyToTheKeyring() {
         QTemporaryDir dir;
         auto secrets = std::make_shared<MemorySecretStore>();
@@ -1376,16 +1415,42 @@ private slots:
                                .toString();
         QVERIFY(!id.isEmpty());
         const QString account = "server:" + id + ":password";
-        QTRY_COMPARE(secrets->lookup(account), std::optional<QString>("pw-7d3f-hunter2"));
+        // Not even the keyring, until the server takes it
+        // (aFormPasswordIsKeptOnlyOnceTheServerTakesIt).
+        QTest::qWait(200);
+        QCOMPARE(secrets->lookup(account), std::nullopt);
         QFile config(dir.filePath("config/config.json"));
         QVERIFY(config.open(QIODevice::ReadOnly));
         const QByteArray saved = config.readAll();
         QVERIFY(saved.contains("files.example.test"));
         QVERIFY(!saved.contains("pw-7d3f"));
 
+        // Taken by the server, it is in the keyring; renamed, the server
+        // keeps it; given another host, the password isn't sent there.
+        secrets->store(account, "test", "pw-7d3f-hunter2");
+        QCOMPARE(backend.saveServer({{"id", id}, {"name", "Files"}, {"host", "files.example.test"}, {"user", "ana"}, {"signIn", 2}})
+                     .value("id").toString(), id);
+        QTest::qWait(200);
+        QCOMPARE(secrets->lookup(account), std::optional<QString>("pw-7d3f-hunter2"));
+        backend.saveServer({{"id", id}, {"host", "elsewhere.example.test"}, {"user", "ana"}, {"signIn", 2}});
+        QTRY_COMPARE(secrets->lookup(account), std::nullopt);
+
+        secrets->store(account, "test", "pw-7d3f-hunter2");
         backend.removeServer(id);
         QTRY_COMPARE(secrets->lookup(account), std::nullopt);
         QVERIFY(backend.servers().isEmpty());
+    }
+
+    // A server's own words, shown behind Show details, can't hide as
+    // something else: no control characters or direction overrides, and
+    // not a page long.
+    void aServersWordsAreShownAsTheyAre() {
+        const QString raw = QString("550 \x1b[2Jcleared\r\nfile ") + QChar(0x202E) + "gnp.exe" + QChar(0x85) + QString(5000, 'x');
+        const FsError error(FsError::PermissionDenied, "Airlift's sentence.", raw);
+        QCOMPARE(error.message, QString("Airlift's sentence."));
+        QVERIFY(error.detail.startsWith(QString("550 ") + QChar(0xFFFD) + "[2Jcleared" + QChar(0xFFFD) + "\nfile " + QChar(0xFFFD) + "gnp.exe" + QChar(0xFFFD)));
+        QCOMPARE(error.detail.size(), 2001);
+        QVERIFY(error.detail.endsWith(QChar(0x2026)));
     }
 
     // A bucket is kept across a restart: its fields in the settings, its
@@ -2127,6 +2192,19 @@ private slots:
         QCOMPARE(QDir(dir.filePath("to")).entryList(QDir::Files | QDir::Hidden), QStringList({"paused.iso", "running.iso"}));
     }
 
+    // Set up first thing in main(), as the app's is (ProcessSetup): a write
+    // to a connection the other end dropped fails with EPIPE, and doesn't
+    // end the process with SIGPIPE.
+    void aWriteToADroppedConnectionDoesntEndAirlift() {
+        int ends[2];
+        QCOMPARE(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends), 0);
+        ::close(ends[1]);
+        errno = 0;
+        QCOMPARE(::write(ends[0], "x", 1), ssize_t(-1));
+        QCOMPARE(errno, EPIPE);
+        ::close(ends[0]);
+    }
+
     // A journal that can't be written is said once; the transfers still land.
     void aJournalThatCantBeWrittenSaysSoOnce() {
         QTemporaryDir dir;
@@ -2265,6 +2343,7 @@ private slots:
 };
 
 int main(int argc, char *argv[]) {
+    const ProcessSetup setup;
     QGuiApplication app(argc, argv);
     app.setAttribute(Qt::AA_Use96Dpi, true);
     if (qEnvironmentVariableIsSet("AIRLIFT_SEND_UNTIL_KILLED"))

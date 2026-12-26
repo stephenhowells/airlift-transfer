@@ -47,6 +47,8 @@ public:
     Prompter *prompter() { return &m_prompter; }
     // Off the window's thread, one at a time, in order.
     void storeSecret(const QString &account, const QString &label, const QString &secret);
+    // Kept in memory until a sign-in with it works, then in the keyring.
+    void holdSecret(const QString &account, const QString &label, const QString &secret);
     void forgetSecret(const QString &account);
 
     QJsonArray toJson() const;

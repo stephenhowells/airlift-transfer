@@ -25,10 +25,6 @@ constexpr int LinksLookedUp = 200;
 // Commands sent in one go when deleting a folder's files.
 constexpr int DeletesAtOnce = 100;
 
-struct CurlGlobal {
-    CurlGlobal() { curl_global_init(CURL_GLOBAL_DEFAULT); }
-    ~CurlGlobal() { curl_global_cleanup(); }
-};
 
 bool finalLine(const QByteArray &line) {
     return line.size() >= 4 && line.at(3) == ' ' && std::isdigit(uchar(line.at(0))) && std::isdigit(uchar(line.at(1)))
@@ -125,7 +121,6 @@ struct FtpFileSystem::Request {
 
 FtpFileSystem::FtpFileSystem(Server server, Prompter *prompter, SecretStore *secrets, Hooks hooks)
     : m_server(std::move(server)), m_prompter(prompter), m_secrets(secrets), m_hooks(std::move(hooks)) {
-    static CurlGlobal global;
     m_multi = curl_multi_init();
     // Keep signed-in connections between requests: by default the cache
     // holds four per handle added, and between requests none is.
@@ -605,6 +600,8 @@ FsError FtpFileSystem::connect(const CancelToken &token) {
             m_home.chop(1);
         if (remember && m_secrets)
             m_secrets->store(account, tr("Airlift: %1").arg(who() + QLatin1Char('@') + m_server.label()), m_password);
+        else if (fromKeyring && m_secrets)
+            m_secrets->accepted(account);
         m_connected = true;
         return {};
     }

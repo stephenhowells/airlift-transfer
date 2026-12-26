@@ -16,6 +16,7 @@
     "other": "%1 can't rename a folder, so Airlift copies its %Ln items to the new name, then deletes the originals."
   },
   "%1 changed on the server while it was being fetched, so it will be fetched again.": "%1 changed on the server while it was being fetched, so it will be fetched again.",
+  "%1 changed while Airlift was moving it, so it was left where it was; the new name has the version from before.": "%1 changed while Airlift was moving it, so it was left where it was; the new name has the version from before.",
   "%1 changed while it was being sent, so it will be sent again.": "%1 changed while it was being sent, so it will be sent again.",
   "%1 closed the connection. Airlift will try again.": "%1 closed the connection. Airlift will try again.",
   "%1 couldn't be deleted. Try again.": "%1 couldn't be deleted. Try again.",

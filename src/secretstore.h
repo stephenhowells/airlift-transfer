@@ -19,6 +19,9 @@ public:
     // `label` is how the keyring lists it ("Airlift: web-01").
     virtual bool store(const QString &account, const QString &label, const QString &secret) = 0;
     virtual void remove(const QString &account) = 0;
+    // The server took the secret lookup() gave for `account`. A store that
+    // holds a typed secret until then (QueuedSecretStore) keeps it now.
+    virtual void accepted(const QString &) {}
 };
 
 // For this session only: the tests, and the keyring's stand-in when there
@@ -61,6 +64,11 @@ public:
     std::optional<QString> lookup(const QString &account) override;
     bool store(const QString &account, const QString &label, const QString &secret) override;
     void remove(const QString &account) override;
+    // A password typed in the server form: lookup() answers it, but it is
+    // written only once the server accepts it, and dropped by any later
+    // write or removal.
+    void hold(const QString &account, const QString &label, const QString &secret);
+    void accepted(const QString &account) override;
     // Before the write is started; settled() once it is done. An empty
     // `secret` is a removal.
     int queue(const QString &account, std::optional<QString> secret);
@@ -69,6 +77,8 @@ public:
 private:
     std::shared_ptr<SecretStore> m_inner;
     QMutex m_lock;
+    // Account: its label and secret.
+    QHash<QString, QPair<QString, QString>> m_held;
     QHash<QString, QPair<int, std::optional<QString>>> m_pending;
     int m_next = 0;
 };

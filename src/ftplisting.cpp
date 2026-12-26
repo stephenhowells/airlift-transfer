@@ -131,6 +131,12 @@ bool unixLine(const QString &line, FileEntry &entry, const QDateTime &now) {
     return name != QLatin1String(".") && name != QLatin1String("..");
 }
 
+// A carriage return or a NUL can't be sent back in a command: sent, a CR
+// would end it early and start another. (A line break ends the line.)
+bool plain(const QString &line) {
+    return !line.contains(QLatin1Char('\r')) && !line.contains(QChar(0));
+}
+
 bool dosLine(const QString &line, FileEntry &entry) {
     // "12-24-26  09:12AM       <DIR>          public", 24-hour on Windows CE,
     // a four-digit year on some. A file's size is followed by one space.
@@ -165,6 +171,8 @@ bool dosLine(const QString &line, FileEntry &entry) {
 
 bool parseMlsd(QByteArrayView bytes, FileEntry &entry) {
     const QString line = QString::fromUtf8(bytes);
+    if (!plain(line))
+        return false;
     // Facts end with ';' and one space. A value can hold a space (a link's
     // target in Pure-FTPd's OS.unix=slink:), so look for both together.
     const qsizetype end = line.indexOf(QLatin1String("; "));
@@ -229,7 +237,7 @@ bool parseList(QByteArrayView bytes, FileEntry &entry, const QDateTime &now) {
     QString line = QString::fromUtf8(bytes);
     if (line.endsWith(QLatin1Char('\r')))
         line.chop(1);
-    if (line.isEmpty() || line.startsWith(QLatin1String("total ")))
+    if (line.isEmpty() || line.startsWith(QLatin1String("total ")) || !plain(line))
         return false;
     if (unixLine(line, entry, now))
         return true;

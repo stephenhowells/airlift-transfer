@@ -17,6 +17,7 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "processsetup.h"
 #include "secretstore.h"
 #include "singleinstance.h"
 #include "swipegesture.h"
@@ -25,6 +26,7 @@
 #include "wheelclock.h"
 
 int main(int argc, char *argv[]) {
+    const ProcessSetup setup;
     QGuiApplication app(argc, argv);
     app.setApplicationName("airlift-transfer");
     app.setApplicationVersion(AIRLIFT_VERSION);

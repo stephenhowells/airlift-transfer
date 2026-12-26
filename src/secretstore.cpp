@@ -98,6 +98,8 @@ void KeyringSecretStore::remove(const QString &account) {
 std::optional<QString> QueuedSecretStore::lookup(const QString &account) {
     {
         QMutexLocker locker(&m_lock);
+        if (const auto held = m_held.constFind(account); held != m_held.constEnd())
+            return held->second;
         if (const auto found = m_pending.constFind(account); found != m_pending.constEnd())
             return found->second;
     }
@@ -105,15 +107,40 @@ std::optional<QString> QueuedSecretStore::lookup(const QString &account) {
 }
 
 bool QueuedSecretStore::store(const QString &account, const QString &label, const QString &secret) {
+    {
+        QMutexLocker locker(&m_lock);
+        m_held.remove(account);
+    }
     return m_inner->store(account, label, secret);
 }
 
 void QueuedSecretStore::remove(const QString &account) {
+    {
+        QMutexLocker locker(&m_lock);
+        m_held.remove(account);
+    }
     m_inner->remove(account);
+}
+
+void QueuedSecretStore::hold(const QString &account, const QString &label, const QString &secret) {
+    QMutexLocker locker(&m_lock);
+    m_held.insert(account, {label, secret});
+}
+
+void QueuedSecretStore::accepted(const QString &account) {
+    QPair<QString, QString> held;
+    {
+        QMutexLocker locker(&m_lock);
+        if (!m_held.contains(account))
+            return;
+        held = m_held.take(account);
+    }
+    m_inner->store(account, held.first, held.second);
 }
 
 int QueuedSecretStore::queue(const QString &account, std::optional<QString> secret) {
     QMutexLocker locker(&m_lock);
+    m_held.remove(account);
     m_pending.insert(account, {++m_next, std::move(secret)});
     return m_next;
 }

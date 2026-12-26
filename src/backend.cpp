@@ -302,6 +302,9 @@ QVariantMap Backend::saveServer(const QVariantMap &form) {
             m_servers.storeSecret(saved->tokenAccount(), tr("Airlift: %1 session token").arg(saved->label()), token);
         return {{"id", id}};
     }
+    // A saved password is for one user on one host: not sent elsewhere.
+    const bool moved = !existing.isEmpty() && (server.host != form.value("host").toString().trimmed()
+                                               || server.user != form.value("user").toString());
     server.host = form.value("host").toString().trimmed();
     server.user = form.value("user").toString();
     const bool ftp = server.protocol == Server::Ftp;
@@ -326,10 +329,12 @@ QVariantMap Backend::saveServer(const QVariantMap &form) {
         return {{"problem", problem}};
     const QString id = m_servers.save(server);
     const QString password = form.value("password").toString();
-    if (server.signIn == Server::Password && !password.isEmpty()) {
-        const Server *saved = m_servers.find(id);
-        m_servers.storeSecret(saved->passwordAccount(), tr("Airlift: %1").arg(saved->label()), password);
-    }
+    const Server *saved = m_servers.find(id);
+    if (server.signIn == Server::Password && !password.isEmpty())
+        // To the keyring once the server takes it, not before.
+        m_servers.holdSecret(saved->passwordAccount(), tr("Airlift: %1").arg(saved->label()), password);
+    else if (moved)
+        m_servers.forgetSecret(saved->passwordAccount());
     return {{"id", id}};
 }
 

@@ -55,7 +55,25 @@ public:
 
     FsError() = default;
     FsError(Kind kind, QString message, QString detail = {})
-        : kind(kind), message(std::move(message)), detail(std::move(detail)), retryable(retryableKind(kind)) {}
+        : kind(kind), message(std::move(message)), detail(readable(std::move(detail))), retryable(retryableKind(kind)) {}
+
+    // A server's own words, as Show details shows them: no control
+    // characters but line breaks and tabs, no direction overrides (which
+    // can make text read as something else), and at most 2,000 characters.
+    static QString readable(QString text) {
+        constexpr qsizetype Most = 2000;
+        if (text.size() > Most) {
+            text.truncate(text.at(Most - 1).isHighSurrogate() ? Most - 1 : Most);
+            text += QChar(0x2026);
+        }
+        for (QChar &c : text) {
+            const char16_t u = c.unicode();
+            if ((u < 0x20 && u != u'\n' && u != u'\t') || (u >= 0x7f && u < 0xa0) || (u >= 0x202a && u <= 0x202e)
+                || (u >= 0x2066 && u <= 0x2069))
+                c = QChar(QChar::ReplacementCharacter);
+        }
+        return text;
+    }
 
     bool failed() const { return kind != None; }
     int kindValue() const { return kind; }

@@ -6,6 +6,7 @@
 #include "ftpfilesystem.h"
 #include "ftplisting.h"
 #include "localfilesystem.h"
+#include "processsetup.h"
 #include "prompter.h"
 #include "secretstore.h"
 #include "transfer.h"
@@ -402,6 +403,11 @@ private slots:
             QVERIFY2(!FtpListing::parseList(line, entry, Captured), line);
         for (const char *line : {"type=cdir;modify=20261225201013; .", "Type=pdir;Perm=e; ..", "nofacts", "type=dir; ..", "size=3; untyped"})
             QVERIFY2(!FtpListing::parseMlsd(line, entry), line);
+        // A name that can't be sent back in a command (a CR or a NUL in it).
+        for (const QByteArray &bad : {QByteArray("a\rDELE b"), QByteArray("a\0b", 3)}) {
+            QVERIFY2(!FtpListing::parseMlsd("type=file;size=1; " + bad, entry), bad.toHex());
+            QVERIFY2(!FtpListing::parseList("-rw-r--r--   1 ftp ftp 1 Dec 25 20:10 " + bad, entry, Captured), bad.toHex());
+        }
     }
 
     // CRLF or LF, split anywhere, a line left unfinished at the end.
@@ -948,6 +954,40 @@ private slots:
         QVERIFY(QDir(dir.filePath("elsewhere")).isEmpty());
     }
 
+    // A listed name holding a carriage return or a NUL never reaches a
+    // command: looked up with CWD, its CR would end the command early and
+    // start another (DELE here). libcurl already reads a lone CR in an
+    // ASCII listing as a line break; the parsers refuse what's left.
+    void aNameThatWouldSplitACommandIsLeftOut() {
+        QTemporaryDir dir;
+        const QString home = makeRoot(dir) + "/home/ana";
+        QDir().mkpath(home + "/www/real");
+        writeFile(home + "/www/keep.txt", "keep");
+        FakeFtp fake(config(dir.filePath("root"), "explicit",
+                            {{"extraLinks", QJsonObject{{"/home/ana/www", QJsonArray{"elsewhere", "x\rDELE keep.txt", QString("a") + QChar(0) + "b"}}}},
+                             {"extraNames", QJsonObject{{"/home/ana/www", QJsonArray{"y\rRMD real"}}}}}),
+                     script());
+        MemorySecretStore secrets;
+        Asker asker;
+        asker.accept();
+        Server s = server(fake);
+        secrets.store(s.passwordAccount(), "test", "s3cret");
+        auto connection = open(s, asker, secrets);
+        QHash<QString, FileEntry> entries;
+        const FsError error = list(*connection, "/home/ana/www", entries);
+        QVERIFY2(!error.failed(), qPrintable(error.message));
+        QVERIFY(entries.contains("keep.txt") && entries.contains("real") && entries.contains("elsewhere"));
+        for (const QString &name : entries.keys())
+            QVERIFY2(!name.contains('\r') && !name.contains(QChar(0)), qPrintable(name.toUtf8().toHex()));
+        // The link named "elsewhere" was looked up, so CWD lookups ran.
+        QVERIFY(!fake.commands("CWD").isEmpty());
+        for (const QJsonObject &command : fake.commands())
+            QVERIFY2(!command["arg"].toString().contains('\r') && !command["arg"].toString().contains(QChar(0)),
+                     qPrintable(command["cmd"].toString() + " " + command["arg"].toString()));
+        QVERIFY(fake.commands("DELE").isEmpty() && fake.commands("RMD").isEmpty());
+        QVERIFY(QFile::exists(home + "/www/keep.txt") && QFileInfo(home + "/www/real").isDir());
+    }
+
     // A server at its limit answers 421 at once: that is too many
     // connections, which the engine answers with fewer, not a timeout.
     void aFullServerSaysSo() {
@@ -967,5 +1007,11 @@ private slots:
     }
 };
 
-QTEST_GUILESS_MAIN(FtpTests)
+int main(int argc, char *argv[]) {
+    const ProcessSetup setup;
+    QCoreApplication app(argc, argv);
+    FtpTests tests;
+    QTEST_SET_MAIN_SOURCE_PATH
+    return QTest::qExec(&tests, argc, argv);
+}
 #include "ftp_tests.moc"

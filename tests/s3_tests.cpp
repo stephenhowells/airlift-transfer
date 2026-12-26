@@ -5,6 +5,7 @@
 #include "connection.h"
 #include "fakes3.h"
 #include "localfilesystem.h"
+#include "processsetup.h"
 #include "prompter.h"
 #include "s3filesystem.h"
 #include "secretstore.h"
@@ -657,6 +658,32 @@ private slots:
         QCOMPARE(fake.objects("media").keys(), QStringList{"big.bin"});
     }
 
+    // An original changed while it is renamed (between the copy and the
+    // delete) is never deleted: it stays, and the error says so.
+    void aRenameNeverDeletesAChangedOriginal() {
+        FakeS3 fake(config("aws"), script());
+        QVERIFY(fake.running());
+        fake.put("media", "notes.txt", "first\n");
+        fake.put("media", "site/a.txt", "a1\n");
+        auto fs = open(server(fake), Secret);
+        for (const auto &[op, from, to, changed] :
+             {std::tuple{"DeleteObject", "/media/notes.txt", "/media/kept.txt", "notes.txt"},
+              std::tuple{"DeleteObjects", "/media/site/", "/media/moved/", "site/a.txt"}}) {
+            // The delete waits; meanwhile someone writes the original.
+            fake.fault({{"op", op}, {"action", "slow"}, {"delay", 1.5}});
+            const QString a = from, b = to;
+            std::future<FsError> renamed = std::async(std::launch::async, [&fs, a, b] { return fs->rename(a, b, CancelToken()); });
+            QTest::qWait(700);
+            fake.put("media", changed, "second, longer\n");
+            const FsError error = renamed.get();
+            QCOMPARE(error.kind, FsError::Conflict);
+            QVERIFY2(error.message.contains("changed while Airlift was moving it"), qPrintable(error.message));
+            QCOMPARE(fake.objects("media").value(changed)["size"].toInt(), 15);
+        }
+        QCOMPARE(fake.objects("media").value("kept.txt")["size"].toInt(), 6);
+        QCOMPARE(fake.objects("media").value("moved/a.txt")["size"].toInt(), 3);
+    }
+
     // A busy or failing server is tried again by the queue until it answers.
     void theQueueRetriesABusyServer() {
         FakeS3 fake(config("aws"), script());
@@ -805,5 +832,11 @@ private slots:
     }
 };
 
-QTEST_GUILESS_MAIN(S3Tests)
+int main(int argc, char *argv[]) {
+    const ProcessSetup setup;
+    QCoreApplication app(argc, argv);
+    S3Tests tests;
+    QTEST_SET_MAIN_SOURCE_PATH
+    return QTest::qExec(&tests, argc, argv);
+}
 #include "s3_tests.moc"

@@ -610,6 +610,8 @@ int SftpFileSystem::signInWithPassword(const CancelToken &token, FsError &error)
         if (rc == SSH_AUTH_SUCCESS || rc == SSH_AUTH_PARTIAL) {
             if (remember)
                 m_newSecrets << NewSecret{account, passwordLabel(), password};
+            else if (fromKeyring && m_secrets)
+                m_secrets->accepted(account);
             return rc;
         }
         if (rc != SSH_AUTH_DENIED)
@@ -630,7 +632,16 @@ int SftpFileSystem::signInWithPassword(const CancelToken &token, FsError &error)
 // authenticator after a key or password. One hidden "Password:" is the
 // password, and is answered as one.
 int SftpFileSystem::signInInteractively(const CancelToken &token, FsError &error) {
+    const QString account = m_server.passwordAccount();
     bool usedPassword = false;
+    // The last answer was the saved password: what comes next says whether
+    // the server took it.
+    bool savedAnswered = false;
+    const auto settleSaved = [&](bool taken) {
+        if (savedAnswered && m_secrets)
+            taken ? m_secrets->accepted(account) : m_secrets->remove(account);
+        savedAnswered = false;
+    };
     int rc = ssh_userauth_kbdint(m_session, nullptr, nullptr);
     while (rc == SSH_AUTH_INFO) {
         const int count = ssh_userauth_kbdint_getnprompts(m_session);
@@ -640,11 +651,16 @@ int SftpFileSystem::signInInteractively(const CancelToken &token, FsError &error
             const QString prompt = text(ssh_userauth_kbdint_getprompt(m_session, unsigned(i), &echo)).trimmed();
             fields << Prompter::Field{prompt.endsWith(':') ? prompt.chopped(1).trimmed() : prompt, !echo};
         }
-        if (count == 1 && fields[0].hidden && fields[0].label.contains(QLatin1String("password"), Qt::CaseInsensitive)
-            && m_server.signIn != Server::KeyFile && !usedPassword) {
+        const bool asksPassword = count == 1 && fields[0].hidden
+                               && fields[0].label.contains(QLatin1String("password"), Qt::CaseInsensitive)
+                               && m_server.signIn != Server::KeyFile;
+        // Asked for the password again, it was refused; asked anything
+        // else (a code), it was taken.
+        settleSaved(!asksPassword);
+        if (asksPassword && !usedPassword) {
             usedPassword = true;
-            const QString account = m_server.passwordAccount();
             std::optional<QString> password = m_secrets ? m_secrets->lookup(account) : std::nullopt;
+            savedAnswered = password.has_value();
             if (!password) {
                 const Prompter::Answer answer = askPassword({}, token);
                 if (!answer.accepted) {
@@ -675,6 +691,8 @@ int SftpFileSystem::signInInteractively(const CancelToken &token, FsError &error
         }
         rc = ssh_userauth_kbdint(m_session, nullptr, nullptr);
     }
+    if (rc == SSH_AUTH_SUCCESS || rc == SSH_AUTH_PARTIAL || rc == SSH_AUTH_DENIED)
+        settleSaved(rc != SSH_AUTH_DENIED);
     if (rc == SSH_AUTH_DENIED)
         error = FsError(FsError::AuthFailed, tr("%1 didn't accept what you typed. Try again.").arg(m_server.label()));
     return rc;

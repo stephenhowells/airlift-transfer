@@ -486,8 +486,7 @@ FsError S3FileSystem::makeFolder(const QString &path, const CancelToken &token) 
     return response.status == 200 ? FsError() : failure(response, Op::MakeFolder, path);
 }
 
-FsError S3FileSystem::keysUnder(const QString &bucket, const QByteArray &prefix, QList<QPair<QByteArray, qint64>> &keys,
-                                const CancelToken &token) {
+FsError S3FileSystem::keysUnder(const QString &bucket, const QByteArray &prefix, QList<Key> &keys, const CancelToken &token) {
     QByteArray continuation;
     do {
         SigV4::Pairs query{{"list-type", "2"}, {"encoding-type", "url"}, {"prefix", prefix}};
@@ -503,7 +502,8 @@ FsError S3FileSystem::keysUnder(const QString &bucket, const QByteArray &prefix,
         const bool encoded = root.value(u"EncodingType") == QLatin1String("url");
         for (const Node &node : root.children)
             if (node.name == QLatin1String("Contents"))
-                keys.append({encoded ? urlDecoded(node.value(u"Key")) : node.value(u"Key").toUtf8(), node.value(u"Size").toLongLong()});
+                keys.append({encoded ? urlDecoded(node.value(u"Key")) : node.value(u"Key").toUtf8(), node.value(u"Size").toLongLong(),
+                             node.value(u"ETag").toUtf8()});
         continuation = root.value(u"IsTruncated") == QLatin1String("true") ? root.value(u"NextContinuationToken").toUtf8() : QByteArray();
     } while (!continuation.isEmpty());
     return {};
@@ -513,17 +513,21 @@ FsError S3FileSystem::count(const QString &path, qint64 &items, const CancelToke
     if (const FsError error = ensureConnected(token); error.failed())
         return error;
     const Where at = where(path);
-    QList<QPair<QByteArray, qint64>> keys;
+    QList<Key> keys;
     const FsError error = keysUnder(at.bucket, at.prefix(), keys, token);
     items = keys.size();
     return error;
 }
 
-FsError S3FileSystem::deleteKeys(const QString &bucket, const QList<QByteArray> &keys, const CancelToken &token) {
+FsError S3FileSystem::deleteKeys(const QString &bucket, const QList<Key> &keys, bool unchanged, const CancelToken &token) {
     for (qsizetype start = 0; start < keys.size(); start += 1000) {
         QString body = QStringLiteral("<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>");
-        for (qsizetype i = start; i < std::min<qsizetype>(keys.size(), start + 1000); ++i)
-            body += QStringLiteral("<Object><Key>%1</Key></Object>").arg(xmlEscaped(keys[i]));
+        for (qsizetype i = start; i < std::min<qsizetype>(keys.size(), start + 1000); ++i) {
+            const QString etag = unchanged && !keys[i].etag.isEmpty()
+                                   ? QStringLiteral("<ETag>%1</ETag>").arg(QString::fromUtf8(keys[i].etag).toHtmlEscaped())
+                                   : QString();
+            body += QStringLiteral("<Object><Key>%1</Key>%2</Object>").arg(xmlEscaped(keys[i].name), etag);
+        }
         body += QStringLiteral("</Delete>");
         const QByteArray xml = body.toUtf8();
         const HttpResponse response = send(m_http,
@@ -538,6 +542,8 @@ FsError S3FileSystem::deleteKeys(const QString &bucket, const QList<QByteArray> 
             return failure(HttpResponse{500, {}, response.body, {}}, Op::Delete, QLatin1Char('/') + bucket);
         // Quiet: only what couldn't be deleted comes back.
         if (const Node *refused = root.child(u"Error")) {
+            if (refused->value(u"Code") == QLatin1String("PreconditionFailed"))
+                return changedWhileMoving(refused->value(u"Key"));
             HttpResponse one{403, {}, {}, {}};
             one.body = "<Error><Code>" + refused->value(u"Code").toUtf8() + "</Code><Message>" + refused->value(u"Message").toUtf8()
                      + "</Message></Error>";
@@ -566,13 +572,10 @@ FsError S3FileSystem::remove(const QStringList &paths, const CancelToken &token)
                 return failure(response, Op::Delete, path);
             continue;
         }
-        QList<QPair<QByteArray, qint64>> found;
-        if (const FsError error = keysUnder(at.bucket, at.prefix(), found, token); error.failed())
+        QList<Key> keys;
+        if (const FsError error = keysUnder(at.bucket, at.prefix(), keys, token); error.failed())
             return error;
-        QList<QByteArray> keys;
-        for (const auto &[key, size] : found)
-            keys << key;
-        if (const FsError error = deleteKeys(at.bucket, keys, token); error.failed())
+        if (const FsError error = deleteKeys(at.bucket, keys, false, token); error.failed())
             return error;
     }
     return {};
@@ -700,22 +703,36 @@ FsError S3FileSystem::rename(const QString &from, const QString &to, const Cance
         return error;
     // S3 can't rename: each object is copied, and the originals deleted
     // only once every copy is there.
+    // An original is deleted only while it is the one copied: one changed
+    // meanwhile stays, and the new name holds the earlier version.
     if (entry.type == FileEntry::File) {
         if (const FsError error = copyObject(a.bucket, a.key, b.key, entry.size, token); error.failed())
             return error;
-        const HttpResponse response = send(m_http, {"DELETE", a.bucket, a.key, {}, {}, {}}, token);
+        SigV4::Pairs unchanged;
+        if (!entry.version.isEmpty())
+            unchanged.append({"If-Match", entry.version.toUtf8()});
+        HttpResponse response = send(m_http, {"DELETE", a.bucket, a.key, {}, unchanged, {}}, token);
+        // A service that doesn't know the header says so.
+        if (response.status == 501 && !unchanged.isEmpty())
+            response = send(m_http, {"DELETE", a.bucket, a.key, {}, {}, {}}, token);
+        if (response.status == 412)
+            return changedWhileMoving(QString::fromUtf8(a.key));
         return response.status == 204 || response.status == 200 ? FsError() : failure(response, Op::Delete, from);
     }
-    QList<QPair<QByteArray, qint64>> keys;
+    QList<Key> keys;
     if (const FsError error = keysUnder(a.bucket, a.prefix(), keys, token); error.failed())
         return error;
-    QList<QByteArray> originals;
-    for (const auto &[key, size] : keys) {
-        if (const FsError error = copyObject(a.bucket, key, b.prefix() + key.mid(a.prefix().size()), size, token); error.failed())
+    for (const Key &key : std::as_const(keys))
+        if (const FsError error = copyObject(a.bucket, key.name, b.prefix() + key.name.mid(a.prefix().size()), key.size, token);
+            error.failed())
             return error;
-        originals << key;
-    }
-    return deleteKeys(a.bucket, originals, token);
+    return deleteKeys(a.bucket, keys, true, token);
+}
+
+FsError S3FileSystem::changedWhileMoving(const QString &key) const {
+    return FsError(FsError::Conflict, tr("%1 changed while Airlift was moving it, so it was left where it was; the new name "
+                                         "has the version from before.")
+                                          .arg(FileEntry::visibleName(Paths::name(key))));
 }
 
 FsError S3FileSystem::link(const QString &path, qint64 seconds, QString &url, const CancelToken &token) {

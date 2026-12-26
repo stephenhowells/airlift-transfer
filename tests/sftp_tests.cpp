@@ -12,9 +12,10 @@
 
 #include <libssh/libssh.h>
 
-#include <csignal>
+
 
 #include "connection.h"
+#include "processsetup.h"
 #include "prompter.h"
 #include "secretstore.h"
 #include "sftpfilesystem.h"
@@ -928,6 +929,34 @@ private slots:
         QCOMPARE(fake.passwordsTried(), tried);
     }
 
+    // A password typed in the server form reaches the keyring only once
+    // the server takes it; one it refuses never gets there.
+    void aFormPasswordIsKeptOnlyOnceTheServerTakesIt() {
+        FakeSshServer fake({});
+        QVERIFY(fake.listening());
+        Sshd client;
+        Asker asker;
+        auto keyring = std::make_shared<MemorySecretStore>();
+        QueuedSecretStore secrets(keyring);
+        Server s = server(client, Server::Password);
+        s.port = fake.port();
+        const QString account = s.passwordAccount();
+
+        secrets.hold(account, "Airlift: web-01", "wrong");
+        asker.accept(); // the host key
+        asker.decline(); // asked again once the server refuses it
+        FsError error = connectTo(*connect(s, client, asker, secrets));
+        QCOMPARE(error.kind, FsError::Cancelled);
+        QCOMPARE(keyring->lookup(account), std::nullopt);
+
+        secrets.hold(account, "Airlift: web-01", "hunter2");
+        // Held, it isn't in the keyring yet, but signing in finds it.
+        QCOMPARE(keyring->lookup(account), std::nullopt);
+        error = connectTo(*connect(s, client, asker, secrets));
+        QVERIFY2(!error.failed(), qPrintable(error.message + " / " + error.detail));
+        QCOMPARE(keyring->lookup(account), std::optional<QString>("hunter2"));
+    }
+
     // What is typed to sign in never shows up again: not in the error, its
     // details, Qt's log, or anything libssh writes to stderr.
     void aTypedPasswordIsNeverRepeated() {
@@ -1023,6 +1052,14 @@ private slots:
         error = connectTo(*connect(s, client, asker, secrets));
         QVERIFY(!error.failed());
         QCOMPARE(asker.asked.size(), 2);
+
+        // A saved password the server no longer takes is forgotten, not
+        // tried again on every reconnect.
+        secrets.store(s.passwordAccount(), {}, "old");
+        asker.decline();
+        error = connectTo(*connect(s, client, asker, secrets));
+        QVERIFY(error.failed());
+        QCOMPARE(secrets.lookup(s.passwordAccount()), std::nullopt);
     }
 
     void aDroppedConnectionIsListedAgainOnANewOne() {
@@ -1068,13 +1105,10 @@ private slots:
 };
 
 int main(int argc, char **argv) {
-    ssh_init();
-    std::signal(SIGPIPE, SIG_IGN);
+    const ProcessSetup setup;
     QGuiApplication app(argc, argv);
     SftpTests tests;
-    const int result = QTest::qExec(&tests, argc, argv);
-    ssh_finalize();
-    return result;
+    return QTest::qExec(&tests, argc, argv);
 }
 
 #include "sftp_tests.moc"

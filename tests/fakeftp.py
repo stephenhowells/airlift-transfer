@@ -207,6 +207,8 @@ class FakeFtp:
         # {folder: [name, ...]}: names a hostile server adds to a folder's
         # MLSD listing, such as "../../x", as files of five bytes.
         self.extra_names = {resolve("/", k): v for k, v in (cfg.get("extraNames") or {}).items()}
+        # The same, as links (whose kind the client looks up with CWD).
+        self.extra_links = {resolve("/", k): v for k, v in (cfg.get("extraLinks") or {}).items()}
         self.ctx = self.data_ctx = None
         if self.tls != "none":
             self.ctx = tls_context(cfg["cert"], cfg["key"])
@@ -674,6 +676,8 @@ class Session:
                  mlsx_facts(os.stat(parent), parent, "pdir") + " .."]
         extra = ["type=file;size=5;modify=20260101000000;perm=adfrw; " + name
                  for name in self.fake.extra_names.get(vpath, [])]
+        extra += ["type=OS.unix=slink;modify=20260101000000; " + name
+                  for name in self.fake.extra_links.get(vpath, [])]
         self.send_lines(lines + [mlsx_facts(st, path) + " " + name for name, path, st in rows] + extra)
 
     def cmd_MLST(self, arg):

@@ -175,6 +175,10 @@ void ServerLibrary::storeSecret(const QString &account, const QString &label, co
     });
 }
 
+void ServerLibrary::holdSecret(const QString &account, const QString &label, const QString &secret) {
+    m_secrets->hold(account, label, secret);
+}
+
 void ServerLibrary::forgetSecret(const QString &account) {
     std::shared_ptr<QueuedSecretStore> secrets = m_secrets;
     const int ticket = secrets->queue(account, std::nullopt);

@@ -38,6 +38,8 @@ Dialog {
     // leaves the border and corners whole.
     header: Label {
         text: dialog.title
+        // It holds names, which may look like markup.
+        textFormat: Text.PlainText
         elide: Label.ElideRight
         padding: dialog.padding
         bottomPadding: 0

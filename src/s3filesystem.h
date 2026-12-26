@@ -94,10 +94,16 @@ private:
     FsError ensureConnected(const CancelToken &token);
     QString regionOf(const QString &bucket) const;
     // Every key under a prefix, for deleting, renaming and counting.
-    FsError keysUnder(const QString &bucket, const QByteArray &prefix, QList<QPair<QByteArray, qint64>> &keys,
-                      const CancelToken &token);
+    struct Key {
+        QByteArray name;
+        qint64 size = 0;
+        QByteArray etag;
+    };
+    FsError keysUnder(const QString &bucket, const QByteArray &prefix, QList<Key> &keys, const CancelToken &token);
     FsError copyObject(const QString &bucket, const QByteArray &from, const QByteArray &to, qint64 size, const CancelToken &token);
-    FsError deleteKeys(const QString &bucket, const QList<QByteArray> &keys, const CancelToken &token);
+    // With `unchanged`, each only while its ETag is still the one listed.
+    FsError deleteKeys(const QString &bucket, const QList<Key> &keys, bool unchanged, const CancelToken &token);
+    FsError changedWhileMoving(const QString &key) const;
     // R2 takes one write a second to a key: waits out the rest of it.
     void spaceWrite(const QString &bucket, const QByteArray &key);
 

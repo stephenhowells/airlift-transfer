@@ -10,12 +10,6 @@ struct Http {
     Q_DECLARE_TR_FUNCTIONS(Http)
 };
 
-// curl_global_init once, before any thread uses curl.
-struct CurlGlobal {
-    CurlGlobal() { curl_global_init(CURL_GLOBAL_DEFAULT); }
-    ~CurlGlobal() { curl_global_cleanup(); }
-};
-
 FsError transportError(CURLcode code, const QByteArray &url, const char *detail) {
     const QString host = QUrl::fromEncoded(url).host();
     const QString raw = QString::fromUtf8(detail && *detail ? detail : curl_easy_strerror(code));
@@ -91,7 +85,6 @@ struct HttpClient::Transfer {
 };
 
 HttpClient::HttpClient() {
-    static CurlGlobal global;
     m_multi = curl_multi_init();
 }
 
