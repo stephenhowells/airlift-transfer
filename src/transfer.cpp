@@ -156,12 +156,15 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
             out.partial.clear();
             out.checkpoint = 0;
         } else if (token.state() == CancelToken::Suspended || error.retryable) {
-            // What landed is kept, to carry on from next time.
-            if (!writer->flush(landed, CancelToken()).failed()) {
-                out.partial = writer->partial();
+            // What landed is kept, to carry on from next time. The partial
+            // is kept even when the last of it didn't land: it may have got
+            // its name since the last checkpoint (an S3 upload, created with
+            // its first part), and without it the upload would be left on
+            // the server with nothing to carry it on or remove it.
+            if (!writer->flush(landed, CancelToken()).failed())
                 out.checkpoint = landed;
-                checkpoint(target, out.partial, landed, src.size, src.modified, src.version);
-            }
+            out.partial = writer->partial();
+            checkpoint(target, out.partial, out.checkpoint, src.size, src.modified, src.version);
             writer->abort(true);
         } else {
             writer->abort(false);

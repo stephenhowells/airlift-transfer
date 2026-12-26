@@ -767,6 +767,8 @@ private slots:
         QTRY_COMPARE(left->path(), dir.filePath("Code/site"));
         QTest::keyClick(window, Qt::Key_Right, Qt::AltModifier);
         QTRY_COMPARE(left->path(), dir.filePath("Code"));
+        // Right opens the row with the keyboard, once the listing is back.
+        QTRY_COMPARE(left->model()->nameAt(left->currentIndex()), QString("site"));
         QTest::keyClick(window, Qt::Key_Right);
         QTRY_COMPARE(left->path(), dir.filePath("Code/site"));
         QTRY_COMPARE(left->model()->rowCount(), 4);
@@ -1331,6 +1333,10 @@ private slots:
             QCOMPARE(engine->data(engine->index(0), TransferEngine::DetailRole).toString(), QString("web-01"));
             QCOMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused));
             QVERIFY(w.backend->edits()->sending());
+            // E while it waits opens the copy, edits and all.
+            QTest::keyClick(window, Qt::Key_E);
+            QTRY_COMPARE(w.edited.size(), 2);
+            QCOMPARE(w.edited.last(), copy);
             QVERIFY(write(remote + "/other.txt", "other\n"));
             left->reload();
             QTRY_COMPARE(left->model()->rowCount(), 2);
@@ -1367,7 +1373,7 @@ private slots:
 
             // E again opens the same copy, not another download.
             QTest::keyClick(window, Qt::Key_E);
-            QTRY_COMPARE(w.edited.size(), 2);
+            QTRY_COMPARE(w.edited.size(), 3);
             QCOMPARE(w.edited.last(), copy);
 
             // A large file comes through the transfer engine: it shows in
@@ -1394,11 +1400,11 @@ private slots:
             engine->cancel(0);
             QTRY_COMPARE(engine->rowCount(), 0);
             QTRY_COMPARE(edits.entryList(QDir::Dirs | QDir::NoDotAndDotDot).size(), 1);
-            QCOMPARE(w.edited.size(), 2);
+            QCOMPARE(w.edited.size(), 3);
             // E again downloads it afresh and opens it; its saves go back
             // over the file as it was read, without asking.
             QTest::keyClick(window, Qt::Key_E);
-            QTRY_COMPARE(w.edited.size(), 3);
+            QTRY_COMPARE(w.edited.size(), 4);
             const QString bigCopy = w.edited.last();
             QVERIFY(bigCopy.endsWith("/big.log") && bigCopy != copy);
             QFile bigOpened(bigCopy);
@@ -1981,14 +1987,15 @@ private slots:
         QVERIFY(!left->failed());
 
         // The server is set up again with a new host key: the pane says
-        // why it stopped, and nothing offers to trust the new key.
-        w.backend->disconnectServer(id);
+        // why it stopped, and nothing offers to trust the new key. It goes
+        // down first, so the pane's reconnect can't reach the old one.
         sshd.stop();
+        w.backend->disconnectServer(id);
         QVERIFY(sshd.start("host2_ed25519"));
         left->reload();
-        QTRY_VERIFY_WITH_TIMEOUT(left->failed(), 15000);
-        QVERIFY2(left->errorMessage().startsWith("web-01's host key has changed since you last connected."),
-                 qPrintable(left->errorMessage()));
+        QTRY_VERIFY2_WITH_TIMEOUT(left->errorMessage().startsWith("web-01's host key has changed since you last connected."),
+                                  qPrintable(left->errorMessage()), 15000);
+        QVERIFY(left->failed());
         QVERIFY(!signIn->property("visible").toBool());
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }

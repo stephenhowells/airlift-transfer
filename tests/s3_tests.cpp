@@ -621,6 +621,65 @@ private slots:
         QCOMPARE(out.error.kind, FsError::Network);
     }
 
+    // Paused between reading a chunk and writing it, with parts still in
+    // flight and before the first checkpoint, an upload keeps its id:
+    // carrying on (or cancelling, which aborts by that id) can't leave the
+    // upload on the server.
+    void aPauseBeforeTheFirstCheckpointKeepsTheUpload() {
+        FakeS3 fake(config("aws"), script());
+        QVERIFY(fake.running());
+        // Sent in parts (over 64 MiB); the first checkpoint comes at 64 MiB.
+        const qint64 size = qint64(96) << 20;
+        writeFile(m_dir.filePath("big.bin"), noise(size, 6));
+        // Reads like this computer, but pauses the transfer just after the
+        // read that passes 32 MiB, as a pause landing then would.
+        struct Pausing : LocalFileSystem {
+            CancelToken *pause = nullptr;
+            FsError openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream,
+                             const CancelToken &token) override {
+                std::unique_ptr<ReadStream> inner;
+                if (const FsError error = LocalFileSystem::openRead(path, offset, inner, token); error.failed())
+                    return error;
+                struct Stream : ReadStream {
+                    std::unique_ptr<ReadStream> inner;
+                    CancelToken *pause;
+                    qint64 seen = 0;
+                    qint64 read(char *buffer, qint64 size, FsError &error, const CancelToken &token) override {
+                        const qint64 got = inner->read(buffer, size, error, token);
+                        if (got > 0 && seen < (32 << 20) && (seen += got) >= (32 << 20))
+                            pause->suspend();
+                        return got;
+                    }
+                };
+                auto wrapped = std::make_unique<Stream>();
+                wrapped->inner = std::move(inner);
+                wrapped->pause = pause;
+                stream = std::move(wrapped);
+                return {};
+            }
+        };
+        CancelToken token;
+        Pausing source;
+        source.pause = &token;
+        auto fs = open(server(fake), Secret);
+        // The two parts sent so far are still on their way when it pauses.
+        fake.fault({{"op", "UploadPart"}, {"action", "slow"}, {"delay", 2.0}, {"times", 2}});
+        Send job = upload(m_dir.filePath("big.bin"), "/media/big.bin");
+        TransferProgress progress;
+        const TransferOutcome out = runTransfer(source, *fs, job.plan, progress, [](auto &&...) {}, token);
+        QCOMPARE(out.result, TransferOutcome::Stopped);
+        QCOMPARE(fake.uploads().size(), 1);
+        QCOMPARE(out.partial, fake.uploads().first()["uploadId"].toString());
+
+        // Carried on from there, it lands, and no upload is left behind.
+        LocalFileSystem local;
+        job.plan.partial = out.partial;
+        job.plan.checkpoint = out.checkpoint;
+        QCOMPARE(send(local, *fs, job).result, TransferOutcome::Done);
+        QTRY_VERIFY(fake.uploads().isEmpty());
+        QCOMPARE(fake.objects("media").value("big.bin")["size"].toInteger(), size);
+    }
+
     // Keep both, paused and then cancelled, aborts the upload under its new
     // name: the server holds no unfinished upload afterwards.
     void cancellingAKeepBothUploadAbortsIt() {

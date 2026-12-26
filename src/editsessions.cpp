@@ -85,8 +85,9 @@ void EditSessions::edit(const QString &source, const QString &path) {
     for (const auto &[id, session] : m_sessions) {
         if (session->source != source || session->path != path)
             continue;
-        // Already being edited, or on its way: open the copy again.
-        if (!session->local.isEmpty() && !session->busy && !m_hooks.open(session->local))
+        // Already being edited: open the copy again, even while a save of
+        // it is on its way. One still downloading has no copy to open yet.
+        if (!session->local.isEmpty() && !m_hooks.open(session->local))
             emit notice(tr("%1 couldn't be opened. Check that an app is set up for this kind of file.")
                             .arg(FileEntry::visibleName(Paths::name(path))),
                         true, {});

@@ -92,8 +92,12 @@ public:
     void stop() {
         if (m_process.state() == QProcess::NotRunning)
             return;
+        // Held still first, so no connection being accepted meanwhile can
+        // fork a session after the sessions are found and outlive the
+        // listener.
+        ::kill(pid_t(m_process.processId()), SIGSTOP);
         killSessions();
-        m_process.terminate();
+        m_process.kill();
         m_process.waitForFinished(3000);
     }
     // The connection drops, as if the network had: each session's process
