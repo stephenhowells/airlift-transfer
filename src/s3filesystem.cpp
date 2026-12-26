@@ -793,7 +793,8 @@ private:
         if (got != m_md5) {
             error = FsError(FsError::Integrity, S3FileSystem::tr("%1 arrived damaged: it doesn't match the checksum %2 keeps. Send it again.")
                                                     .arg(FileEntry::visibleName(Paths::name(m_path)), m_fs->m_server.label()),
-                            QStringLiteral("MD5 %1, expected %2 (the object's ETag)")
+                            QStringLiteral("MD5 %1, expected %2 (the object's ETag). A service that doesn't make its "
+                                           "ETags from MD5s fails every download this way.")
                                 .arg(QString::fromLatin1(got.toHex()), QString::fromLatin1(m_md5.toHex())));
             return -1;
         }
@@ -812,17 +813,14 @@ private:
     bool m_checksummed = false;
 };
 
-// The object's MD5, where its ETag is documented to be one: on Amazon S3
-// and R2, for an object written in one piece (a multipart ETag ends in
-// "-n") and not encrypted with SSE-KMS or SSE-C. Other services make their
-// own ETags (MinIO's for encrypted objects aren't MD5s), so a mismatch
-// there could fail a good download; their downloads are checked by size.
+// The object's MD5, where its ETag is one: for an object written in one
+// piece (a multipart ETag ends in "-n") and not encrypted with SSE-KMS or
+// SSE-C, as Amazon S3, R2 and MinIO all make them. A service that makes
+// its own (MinIO started with --no-compat) fails good downloads; the
+// details say that may be why.
 QByteArray S3FileSystem::md5Of(const QString &bucket, const HttpResponse &head) const {
-    const QString endpoint = m_server.endpointUrl();
-    const bool documented = m_server.protocol == Server::R2 || endpoint.isEmpty()
-                         || QUrl(endpoint).host().endsWith(QLatin1String(".amazonaws.com"));
     // Directory buckets (S3 Express One Zone) don't keep MD5s.
-    if (!documented || bucket.endsWith(QLatin1String("--x-s3")))
+    if (bucket.endsWith(QLatin1String("--x-s3")))
         return {};
     if (head.headers.value("x-amz-server-side-encryption").startsWith("aws:kms")
         || head.headers.contains("x-amz-server-side-encryption-customer-algorithm"))

@@ -503,11 +503,10 @@ private slots:
         QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
     }
 
-    // A file written in one piece to R2 or Amazon S3 has its MD5 as its
-    // ETag: a download from the start is compared with it, and a damaged
-    // one fails and leaves nothing behind. An SSE-KMS object's ETag isn't
-    // an MD5, and another service's ETags aren't documented: both are
-    // checked by size, and say so.
+    // A file written in one piece has its MD5 as its ETag, on R2 and on
+    // any other S3 service: a download from the start is compared with it,
+    // and a damaged one fails and leaves nothing behind. An SSE-KMS
+    // object's ETag isn't an MD5: it is checked by size, and says so.
     void aDownloadIsComparedWithAnMd5ETag() {
         FakeS3 fake(config("r2"), script());
         QVERIFY(fake.running());
@@ -554,7 +553,13 @@ private slots:
         job.plan.destPath = dir.filePath("elsewhere.raw");
         out = send(*elsewhere, local, job);
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message));
-        QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
+        QVERIFY2(out.notes.isEmpty(), qPrintable(out.notes.join(" ")));
+        other.fault({{"op", "GetObject"}, {"action", "corrupt"}});
+        job.plan.id = "m5";
+        job.plan.destPath = dir.filePath("elsewhere-damaged.raw");
+        out = send(*elsewhere, local, job);
+        QCOMPARE(out.error.kind, FsError::Integrity);
+        QVERIFY(!QFile::exists(dir.filePath("elsewhere-damaged.raw")));
     }
 
     // A busy or failing server is tried again by the queue until it answers.
