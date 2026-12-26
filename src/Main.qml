@@ -664,11 +664,18 @@ ApplicationWindow {
     // Quitting with transfers running asks first; they carry on next time.
     property bool quitting: false
     onClosing: (close) => {
-        if (win.quitting || !backend.transfers.active)
+        // A save from an edited file isn't kept to carry on, paused or not:
+        // nobody would be editing it next time.
+        const editing = backend.edits.sending
+        if (win.quitting || (!backend.transfers.active && !editing))
             return
         close.accepted = false
+        const copies = backend.displayPath(backend.edits.folder)
         confirm.ask(qsTr("Quit while files are moving?"),
-                    qsTr("Transfers stop now and carry on from where they stopped next time you open Airlift."),
+                    !editing ? qsTr("Transfers stop now and carry on from where they stopped next time you open Airlift.")
+                    : backend.transfers.active
+                    ? qsTr("Transfers stop now and carry on next time you open Airlift. A save from a file you're editing stops too; your edited copy stays in %1.").arg(copies)
+                    : qsTr("A save from a file you're editing is still on its way. If you quit, it stops; your edited copy stays in %1.").arg(copies),
                     qsTr("Quit"), () => { win.quitting = true; backend.quit() })
     }
     // A file being edited changed on its server meanwhile.

@@ -80,6 +80,17 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
     quint32 mode = 0;
     FileEntry existing;
     const FsError looked = dest.stat(target, existing, token);
+    if (looked.failed() && looked.kind != FsError::NotFound)
+        return failed(looked);
+    // Checked just before writing, on the session that writes, so a change
+    // made meanwhile is never written over unasked.
+    if (const auto &expected = plan.expected) {
+        const bool same = !looked.failed() && existing.size == expected->size && existing.modified == expected->modified
+                       && (expected->version.isEmpty() || existing.version.isEmpty() || existing.version == expected->version);
+        if (!same)
+            return failed(FsError(FsError::Conflict, Transfer::tr("%1 changed since Airlift last read it.")
+                                                         .arg(FileEntry::visibleName(Paths::name(target)))));
+    }
     if (!looked.failed()) {
         switch (plan.conflict) {
         case ConflictChoice::Ask:
@@ -107,8 +118,6 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
                 return failed(error);
             break;
         }
-    } else if (looked.kind != FsError::NotFound) {
-        return failed(looked);
     }
 
     WriteOptions options{target, plan.id, direct ? QString() : partial, direct ? 0 : offset, src.modified, direct, replace, expected};
@@ -230,6 +239,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
     if (const FsError checked = dest.stat(target, arrived, token); checked.failed())
         return failed(checked);
     out.finalPath = target;
+    out.arrived = arrived;
     out.partial.clear();
     out.checkpoint = sent;
     if (!writer->note().isEmpty())

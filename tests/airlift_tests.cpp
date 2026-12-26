@@ -1222,8 +1222,9 @@ private slots:
     }
 
     // E on a server's file opens a private copy; a save written into it
-    // and one that replaces it are both sent back; a file someone changed
-    // on the server meanwhile is asked about before it is written over;
+    // and one that replaces it are both sent back, through the transfer
+    // engine; a file someone changed on the server meanwhile is asked
+    // about before it is written over; a refused save keeps the changes;
     // and the copy goes when Airlift does. A local file opens as it is.
     void windowEditsAServerFileAndSendsEachSave() {
         if (!QFile::exists("/usr/sbin/sshd"))
@@ -1313,6 +1314,52 @@ private slots:
             QTest::keyClick(window, Qt::Key_Return);
             QTRY_COMPARE(onServer(), QByteArray("fourth\n"));
             QTRY_VERIFY(!confirm->property("visible").toBool());
+
+            // A save goes through the transfer engine: it shows in the strip,
+            // waits there when paused, and the server's folder lists meanwhile.
+            TransferEngine *engine = w.backend->transfers();
+            const QMetaObject::Connection hold = QObject::connect(engine, &QAbstractItemModel::rowsInserted,
+                                                                  [engine](const QModelIndex &, int first, int) { engine->pause(first); });
+            QVERIFY(write(copy, "fifth\n"));
+            QTRY_COMPARE(engine->rowCount(), 1);
+            QObject::disconnect(hold);
+            QCOMPARE(engine->data(engine->index(0), TransferEngine::NameRole).toString(), QString("notes.md"));
+            QCOMPARE(engine->data(engine->index(0), TransferEngine::DetailRole).toString(), QString("web-01"));
+            QCOMPARE(engine->data(engine->index(0), TransferEngine::StateRole).toInt(), int(TransferEngine::Paused));
+            QVERIFY(w.backend->edits()->sending());
+            QVERIFY(write(remote + "/other.txt", "other\n"));
+            left->reload();
+            QTRY_COMPARE(left->model()->rowCount(), 2);
+            QCOMPARE(onServer(), QByteArray("fourth\n"));
+            // Quitting now says the save would stop, and where the copy is.
+            window->close();
+            QTRY_VERIFY(confirm->property("visible").toBool());
+            QCOMPARE(confirm->property("message").toString(),
+                     QString("A save from a file you're editing is still on its way. If you quit, it stops; your edited copy "
+                             "stays in ~/.cache/airlift-transfer/edit."));
+            QTest::keyClick(window, Qt::Key_Escape);
+            QTRY_VERIFY(!confirm->property("visible").toBool());
+            engine->resume(0);
+            QTRY_COMPARE(onServer(), QByteArray("fifth\n"));
+            QTRY_VERIFY(!w.backend->edits()->sending());
+            QTRY_COMPARE(engine->rowCount(), 0);
+
+            // A save the server refuses says so and keeps the changes; the
+            // next save tries again.
+            toast->setProperty("shown", false);
+            // Read-only, file and folder: no temporary file, and no direct write.
+            QVERIFY(QFile::setPermissions(remote + "/notes.md", QFileDevice::ReadOwner));
+            QVERIFY(QFile::setPermissions(remote, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+            QVERIFY(write(copy, "sixth\n"));
+            QTRY_VERIFY(toast->property("shown").toBool());
+            QVERIFY2(toastText->property("text").toString().endsWith(
+                         "Your changes stay in the copy you're editing. Save again to try once more."),
+                     qPrintable(toastText->property("text").toString()));
+            QCOMPARE(onServer(), QByteArray("fifth\n"));
+            QVERIFY(QFile::setPermissions(remote, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+            QVERIFY(QFile::setPermissions(remote + "/notes.md", QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+            QVERIFY(write(copy, "seventh\n"));
+            QTRY_COMPARE(onServer(), QByteArray("seventh\n"));
 
             // E again opens the same copy, not another download.
             QTest::keyClick(window, Qt::Key_E);

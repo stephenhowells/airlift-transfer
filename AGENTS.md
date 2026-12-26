@@ -31,7 +31,7 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 - Transfers: `transfer.cpp` sends one file (`runTransfer`), scans a folder (`runScan`) and owns the `TransferSlot` threads; `transferengine.cpp` is the queue the strip and panel show; `journal.cpp` keeps unfinished transfers in SQLite. Each `FileSystem` owns its safe writes through `openWrite`/`openRead` streams.
 - S3 and R2: `sigv4.cpp` signs (tested on AWS's published examples), `httpclient.cpp` wraps a curl multi handle, `s3filesystem.cpp` is the file system, its streams and its key-to-name mapping. `tests/s3_tests.cpp` runs it against `tests/fakes3.py` (started by `FakeS3` in `tests/fakes3.h`), a fake S3/R2 that checks every signature itself and injects faults through `/__fake/faults`.
 - FTP and FTPS: `ftplisting.cpp` reads MLSD and Unix/DOS LIST lines (tested on real vsftpd, ProFTPD and Pure-FTPd captures in `tests/listings/`, whose README has the script that made them), `ftpfilesystem.cpp` is the file system and its streams, one curl easy handle per request on one multi handle. `tests/ftp_tests.cpp` runs it against `tests/fakeftp.py` (started by `FakeFtp` in `tests/fakeftp.h`), a scripted FTP/FTPS server that logs every command with whether it arrived encrypted and misbehaves through `/__fake/faults`.
-- Everyday tools: `batchrename.cpp` works out a batch rename's names and the order of its steps, `preview.cpp` reads what Space shows (and serves the picture as `image://preview/…`), `editsessions.cpp` keeps each file opened with E and sends its saves back.
+- Everyday tools: `batchrename.cpp` works out a batch rename's names and the order of its steps, `preview.cpp` reads what Space shows (and serves the picture as `image://preview/…`), `editsessions.cpp` keeps each file opened with E and sends its saves back through `TransferEngine::send` (unjournaled, no batch message, a callback once the job leaves the list).
 - `tests/delay_proxy.py` adds a round trip for the throughput benchmark (`AIRLIFT_BENCH=1 AIRLIFT_BENCH_DELAY_MS=20 build/airlift_sftp_tests sendsAsFastAsOpenSsh`).
 
 ## Conventions
@@ -142,3 +142,5 @@ Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_
 - A `QStringDecoder` decodes only when its result is converted to a `QString`; `hasError()` before that says nothing.
 - A picture centred with a fractional size puts `RoundedCorners` a pixel off its edge; `PreviewDialog` sizes and places it in whole pixels.
 - `Backend::Folders` has a `cache` folder (edit copies); a test that builds a `Backend` passes one in its temp folder.
+- `TransferEngine::active()` leaves out paused jobs, which the journal brings back; a paused edit save isn't journaled, so the quit question also checks `backend.edits.sending`.
+- A read-only SFTP folder isn't a refusal: SFTP then writes the file directly. A test that wants a refused upload makes the file read-only too.

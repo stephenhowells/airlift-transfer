@@ -7,6 +7,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <optional>
 
 #include "filesystem.h"
 
@@ -27,6 +28,10 @@ struct TransferPlan {
     QString partial;
     qint64 checkpoint = 0;
     ConflictChoice conflict = ConflictChoice::Ask;
+    // Replace only this version of what is at destPath (its size, modified
+    // time and, where the server has one, ETag), as edit on save last saw
+    // it; anything else there, or nothing, fails with FsError::Conflict.
+    std::optional<FileEntry> expected;
 };
 
 // Read by the GUI's timer while the worker writes them.
@@ -56,6 +61,8 @@ struct TransferOutcome {
     qint64 resumedFrom = 0;
     // The finished partial couldn't be renamed into place.
     bool renameRefused = false;
+    // The file as it landed, read back once it was in place.
+    FileEntry arrived;
 };
 
 // Told, on the worker's thread, once writing starts and each time more of

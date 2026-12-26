@@ -55,6 +55,15 @@ struct TransferEngine::Job {
     // Carrying on after a quit: the files it found before, which the scan
     // finds again and mustn't queue twice.
     QSet<QString> foundBefore;
+    // A file sent on its own (send()): told how it ended once it leaves
+    // the list, which is a cancel until it says otherwise.
+    std::function<void(const TransferOutcome &)> onDone;
+    TransferOutcome result = [] {
+        TransferOutcome cancelled;
+        cancelled.result = TransferOutcome::Stopped;
+        cancelled.error = FsError(FsError::Cancelled, {});
+        return cancelled;
+    }();
     double speed() const { return weight > 0 ? average / weight : 0; }
 };
 
@@ -130,6 +139,10 @@ TransferEngine::Job *TransferEngine::append(std::unique_ptr<Job> j) {
 }
 
 void TransferEngine::save(const Job *j) {
+    // Sent on its own for someone who hears how it ends: not carried on
+    // after a restart, when nobody would.
+    if (j->onDone)
+        return;
     JournalRow row;
     row.id = j->id;
     row.batch = j->batch;
@@ -165,8 +178,9 @@ void TransferEngine::restore(const QList<JournalRow> &rows, const QHash<QString,
         j->sourcePath = row.sourcePath;
         j->dest = row.dest;
         j->destPath = row.destPath;
+        // Only send() expects a version, and its jobs aren't journaled.
         j->plan = {row.id,      row.sourcePath, row.destPath,   row.size, row.modified,
-                   row.version, row.partial,   row.checkpoint, ConflictChoice(std::clamp(row.conflict, 0, 4))};
+                   row.version, row.partial,   row.checkpoint, ConflictChoice(std::clamp(row.conflict, 0, 4)), std::nullopt};
         j->size = row.size;
         j->done = j->lastDone = row.checkpoint;
         j->note = row.note;
@@ -237,6 +251,35 @@ void TransferEngine::add(const QString &source, const QString &sourceFolder, con
         ++batch.items;
         save(append(std::move(j)));
     }
+    m_batches.insert(batch.id, batch);
+    emit summaryChanged();
+    schedule();
+}
+
+void TransferEngine::send(const QString &source, const QString &sourcePath, const QString &dest, const QString &destPath,
+                          const std::optional<FileEntry> &expected, std::function<void(const TransferOutcome &)> done) {
+    Batch batch;
+    batch.id = newId();
+    batch.dest = dest;
+    batch.destFolder = Paths::parent(destPath);
+    batch.firstName = Paths::name(destPath);
+    batch.conflict = ConflictChoice::Replace;
+    batch.quiet = true;
+    batch.items = 1;
+    auto j = std::make_unique<Job>();
+    j->id = newId();
+    j->batch = batch.id;
+    j->source = source;
+    j->sourcePath = sourcePath;
+    j->dest = dest;
+    j->destPath = destPath;
+    j->plan.id = j->id;
+    j->plan.sourcePath = sourcePath;
+    j->plan.destPath = destPath;
+    j->plan.conflict = ConflictChoice::Replace;
+    j->plan.expected = expected;
+    j->onDone = std::move(done);
+    append(std::move(j));
     m_batches.insert(batch.id, batch);
     emit summaryChanged();
     schedule();
@@ -548,6 +591,7 @@ void TransferEngine::finished(Job *j, const TransferOutcome &out) {
         switch (out.result) {
         case TransferOutcome::Done:
         case TransferOutcome::Skipped: {
+            j->result = out;
             if (out.result == TransferOutcome::Done) {
                 ++batch.sent;
                 for (const QString &note : out.notes)
@@ -612,6 +656,13 @@ void TransferEngine::finished(Job *j, const TransferOutcome &out) {
                         }
                 });
                 j->retryTimer->start(int(QRandomGenerator::global()->bounded(ceiling + 1)));
+            } else if (j->onDone) {
+                // Reported by whoever sent it, who tries again its own way.
+                ++batch.failed;
+                j->result = out;
+                remove({j});
+                j = nullptr;
+                break;
             } else {
                 ++batch.failed;
                 setState(j, Failed);
@@ -662,6 +713,11 @@ void TransferEngine::remove(const QSet<const Job *> &jobs) {
         m_asking = nullptr;
         emit questionChanged();
     }
+    // Told after this pass, from the event loop: a callback that sends
+    // again mustn't change the list while it is being walked.
+    for (const Job *j : jobs)
+        if (j->onDone)
+            QMetaObject::invokeMethod(this, [done = j->onDone, result = j->result] { done(result); }, Qt::QueuedConnection);
     // Each run of neighbouring rows goes at once, from the end.
     for (int last = int(m_jobs.size()) - 1; last >= 0;) {
         if (!jobs.contains(m_jobs[size_t(last)].get())) {
@@ -687,6 +743,8 @@ void TransferEngine::finishBatch(const QString &id) {
     if (live)
         return;
     const Batch batch = m_batches.take(id);
+    if (batch.quiet)
+        return;
     const bool anyLeft = std::any_of(m_jobs.begin(), m_jobs.end(), [&](const auto &j) { return j->batch == id; });
     if (!anyLeft)
         m_journal.removeBatch(id);

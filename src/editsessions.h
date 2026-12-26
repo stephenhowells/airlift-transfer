@@ -8,24 +8,36 @@
 #include <memory>
 
 #include "connection.h"
+#include "transfer.h"
 
 // Edit on save (E): a server's file is downloaded into a private folder
 // and opened in the desktop's editor; each save, including one that
 // replaces the file rather than writing into it, is sent back a moment
-// after the last write. If the server's copy changed since Airlift last
-// read or wrote it, Airlift asks before writing over it. Uploads of one
-// file never overlap and come at least `pause` apart, which also keeps
-// R2's one write a second to a key.
+// after the last write, through the transfer engine, so browsing that
+// server isn't held up while it goes. If the server's copy changed since
+// Airlift last read or wrote it, Airlift asks before writing over it.
+// Uploads of one file never overlap and come at least `pause` apart,
+// which also keeps R2's one write a second to a key.
 class EditSessions : public QObject {
     Q_OBJECT
+    // A save is on its way to its server: quitting now would stop it.
+    Q_PROPERTY(bool sending READ sending NOTIFY sendingChanged)
+    // Where the copies are kept, for the quit question.
+    Q_PROPERTY(QString folder READ folder CONSTANT)
 
 public:
+    using Done = std::function<void(const TransferOutcome &)>;
     struct Hooks {
         // The browsing connection a source's requests go to; null once gone.
         std::function<Connection *(const QString &source)> connection;
         std::function<QString(const QString &source)> label;
         // Opens the private copy in the desktop's editor.
         std::function<bool(const QString &path)> open;
+        // Sends the copy at `local` to `path` on `source`, replacing only
+        // `expected` when given (TransferEngine::send).
+        std::function<void(const QString &local, const QString &source, const QString &path,
+                           const std::optional<FileEntry> &expected, Done done)>
+            send;
     };
 
     // Copies go in `folder`/<session>, each folder the user's alone.
@@ -42,8 +54,11 @@ public:
     void setPause(int ms) { m_pause = ms; }
     // Where a session's copy is, for the tests.
     QString copyOf(const QString &source, const QString &path) const;
+    bool sending() const;
+    QString folder() const { return m_folder; }
 
 signals:
+    void sendingChanged();
     void notice(const QString &text, bool error, const QString &detail);
     // The file changed on `where` since it was opened: replace it?
     void changedOnServer(int id, const QString &name, const QString &where);
@@ -67,6 +82,8 @@ private:
     Session *find(int id) const;
     void touched(const QString &path);
     void send(Session *session, bool replace);
+    void sent(int id, const QByteArray &hash, const TransferOutcome &outcome);
+    void setBusy(Session *session, bool busy);
     void drop(int id);
 
     Hooks m_hooks;

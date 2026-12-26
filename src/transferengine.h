@@ -69,6 +69,15 @@ public:
     // Sends `items` from a folder on one end into a folder on another.
     void add(const QString &source, const QString &sourceFolder, const QList<Item> &items, const QString &dest,
              const QString &destFolder);
+    // Sends one file on its own, as edit on save does: it replaces what is
+    // at `destPath` without asking, but only while that is still
+    // `expected`, when given (FsError::Conflict otherwise). It shows in the
+    // strip and is retried like any transfer, on a slot of its own, so
+    // browsing isn't held up; it is kept out of the journal and of batch
+    // messages. `done` hears once, when it has left the list: landed,
+    // failed for good, or cancelled.
+    void send(const QString &source, const QString &sourcePath, const QString &dest, const QString &destPath,
+              const std::optional<FileEntry> &expected, std::function<void(const TransferOutcome &)> done);
     // The rows arriving in a folder, for the panes showing it.
     QList<Arrival> arrivals(const QString &source, const QString &folder) const;
     bool active() const;
@@ -115,6 +124,8 @@ private:
         ConflictChoice conflict = ConflictChoice::Ask;
         int sent = 0, failed = 0, items = 0, cancelled = 0;
         QString firstName;
+        // Reports through its own callback, not a message (send()).
+        bool quiet = false;
         // Each note a finished item had, once: a finished item leaves the
         // list, so its notes are said in the batch's message.
         QStringList notes;

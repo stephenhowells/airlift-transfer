@@ -4,7 +4,9 @@
 #include <cerrno>
 #include <QDir>
 #include <QFile>
+#include <QPointer>
 #include <QUuid>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include "localfilesystem.h"
 #include "transfer.h"
@@ -42,14 +44,6 @@ TransferOutcome copy(FileSystem &from, FileSystem &to, const QString &source, co
 }
 
 struct Fetched {
-    FsError error;
-    FileEntry entry;
-    QByteArray hash;
-};
-
-struct Sent {
-    enum Kind { Unchanged, Unreadable, Changed, Done, Failed };
-    Kind kind = Failed;
     FsError error;
     FileEntry entry;
     QByteArray hash;
@@ -183,88 +177,75 @@ void EditSessions::send(Session *session, bool replace) {
         session->again = true;
         return;
     }
-    Connection *connection = m_hooks.connection(session->source);
-    if (!connection)
-        return;
-    session->busy = true;
+    setBusy(session, true);
     const int id = session->id;
-    const QString local = session->local, path = session->path, version = session->version;
-    const QByteArray hash = session->hash;
-    const qint64 size = session->size, modified = session->modified;
-    connection->run<Sent>(
-        this,
-        [local, path, version, hash, size, modified, replace](FileSystem &fs, const CancelToken &token, RequestId) {
-            Sent sent;
-            sent.hash = hashOf(local);
-            if (sent.hash.isEmpty()) {
-                sent.kind = Sent::Unreadable;
-                return sent;
-            }
-            if (sent.hash == hash) {
-                sent.kind = Sent::Unchanged;
-                return sent;
-            }
-            if (!replace) {
-                FileEntry now;
-                const FsError looked = fs.stat(path, now, token);
-                // Gone from the server is a change too: sending would bring it back.
-                if (looked.failed() && looked.kind != FsError::NotFound) {
-                    sent.error = looked;
-                    return sent;
-                }
-                if (looked.failed() || now.size != size || now.modified != modified
-                    || (!version.isEmpty() && !now.version.isEmpty() && now.version != version)) {
-                    sent.kind = Sent::Changed;
-                    return sent;
-                }
-            }
-            LocalFileSystem disk;
-            const TransferOutcome outcome = copy(disk, fs, local, path, token);
-            if (outcome.result != TransferOutcome::Done) {
-                sent.error = outcome.error.failed() ? outcome.error : FsError(FsError::Cancelled, {});
-                return sent;
-            }
-            if ((sent.error = fs.stat(path, sent.entry, token)).failed())
-                return sent;
-            sent.kind = Sent::Done;
-            return sent;
-        },
-        [this, id](RequestId, const Sent &sent) {
-            Session *session = find(id);
-            if (!session)
-                return;
-            session->busy = false;
-            const QString name = FileEntry::visibleName(Paths::name(session->path));
-            switch (sent.kind) {
-            case Sent::Unchanged:
-                break;
-            case Sent::Unreadable:
-                // Caught between an editor's steps: look again shortly.
-                session->again = true;
-                break;
-            case Sent::Changed:
-                session->clean = false;
-                emit changedOnServer(id, name, m_hooks.label(session->source));
-                break;
-            case Sent::Done:
-                session->clean = true;
-                session->hash = sent.hash;
-                session->size = sent.entry.size;
-                session->modified = sent.entry.modified;
-                session->version = sent.entry.version;
-                emit notice(tr("Saved %1 to %2.").arg(name, m_hooks.label(session->source)), false, {});
-                break;
-            case Sent::Failed:
-                session->clean = false;
-                if (sent.error.kind != FsError::Cancelled)
-                    emit notice(sent.error.message + QLatin1Char(' ') + tr("Your changes stay in the copy you're editing. Save again to try once more."),
-                                true, sent.error.detail);
-                break;
-            }
-            // Saves made while this one was sent go a pause after it.
-            if (std::exchange(session->again, false))
-                session->pause.start(m_pause);
-        });
+    // Hashed off the window's thread: a save that changes nothing (or an
+    // editor's swap file touching the folder) sends nothing.
+    QPointer<EditSessions> self(this);
+    QtConcurrent::run(hashOf, session->local).then(this, [self, id, replace](const QByteArray &hash) {
+        Session *session = self ? self->find(id) : nullptr;
+        if (!session)
+            return;
+        if (hash.isEmpty() || hash == session->hash) {
+            // Empty: caught between an editor's steps, so look again shortly.
+            session->again |= hash.isEmpty();
+            self->sent(id, hash, {});
+            return;
+        }
+        FileEntry expected;
+        expected.size = session->size;
+        expected.modified = session->modified;
+        expected.version = session->version;
+        self->m_hooks.send(session->local, session->source, session->path,
+                           replace ? std::nullopt : std::optional<FileEntry>(expected),
+                           [self, id, hash](const TransferOutcome &outcome) {
+                               if (self)
+                                   self->sent(id, hash, outcome);
+                           });
+    });
+}
+
+// How a save went; an empty outcome (Failed, no error) is one with
+// nothing to send.
+void EditSessions::sent(int id, const QByteArray &hash, const TransferOutcome &outcome) {
+    Session *session = find(id);
+    if (!session)
+        return;
+    setBusy(session, false);
+    const QString name = FileEntry::visibleName(Paths::name(session->path));
+    if (outcome.result == TransferOutcome::Done) {
+        session->clean = true;
+        session->hash = hash;
+        session->size = outcome.arrived.size;
+        session->modified = outcome.arrived.modified;
+        session->version = outcome.arrived.version;
+        emit notice(tr("Saved %1 to %2.").arg(name, m_hooks.label(session->source)), false, {});
+    } else if (outcome.error.kind == FsError::Conflict) {
+        session->clean = false;
+        emit changedOnServer(id, name, m_hooks.label(session->source));
+    } else if (outcome.error.failed()) {
+        session->clean = false;
+        if (outcome.error.kind != FsError::Cancelled)
+            emit notice(outcome.error.message + QLatin1Char(' ')
+                            + tr("Your changes stay in the copy you're editing. Save again to try once more."),
+                        true, outcome.error.detail);
+    }
+    // Saves made while this one was sent go a pause after it.
+    if (std::exchange(session->again, false))
+        session->pause.start(m_pause);
+}
+
+void EditSessions::setBusy(Session *session, bool busy) {
+    const bool was = sending();
+    session->busy = busy;
+    if (sending() != was)
+        emit sendingChanged();
+}
+
+bool EditSessions::sending() const {
+    // A download in progress has no copy yet, and nothing to lose.
+    return std::any_of(m_sessions.begin(), m_sessions.end(),
+                       [](const auto &entry) { return entry.second->busy && !entry.second->local.isEmpty(); });
 }
 
 void EditSessions::drop(int id) {
