@@ -7,6 +7,7 @@
 #include <QGuiApplication>
 #include <QProcess>
 #include <QSignalSpy>
+#include <QTcpServer>
 #include <QtTest>
 
 #include <libssh/libssh.h>
@@ -176,11 +177,13 @@ class SftpTests : public QObject {
             [=](FileSystem &remote, const CancelToken &token) {
                 LocalFileSystem local;
                 TransferProgress progress;
-                const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified) {
+                const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified,
+                                const QString &version) {
                     plan->partial = partial;
                     plan->checkpoint = landed;
                     plan->size = size;
                     plan->modified = modified;
+                    plan->version = version;
                     if (stopAt >= 0 && landed > stopAt) {
                         if (onCheckpoint)
                             onCheckpoint();
@@ -275,6 +278,30 @@ private slots:
 
     // The connection drops partway through an upload: the failure says a
     // retry can help, keeps what landed, and the next go carries on.
+    // A refused connection fails the transfer, to be tried again; it never
+    // cancels it, which would drop it from the queue and the journal.
+    void aRefusedConnectionFailsTheTransferInsteadOfCancellingIt() {
+        Sshd sshd;
+        QTcpServer closed;
+        QVERIFY(closed.listen(QHostAddress::LocalHost));
+        Server s = server(sshd);
+        s.port = closed.serverPort();
+        closed.close();
+        Asker asker;
+        MemorySecretStore secrets;
+        auto connection = connect(s, sshd, asker, secrets);
+        const QString local = sshd.path("local");
+        QDir().mkpath(local);
+        Send down;
+        down.up = false;
+        down.plan.id = "r1";
+        down.plan.sourcePath = "/srv/site/index.html";
+        down.plan.destPath = local + "/index.html";
+        const TransferOutcome out = send(*connection, down);
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QVERIFY2(out.error.kind != FsError::Cancelled && out.error.retryable, qPrintable(out.error.message));
+    }
+
     void aDroppedUploadCarriesOnWhereItLanded() {
         Sshd sshd;
         sshd.authorize(sshd.makeKey("id_ed25519"));

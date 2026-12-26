@@ -19,6 +19,9 @@ struct FileEntry {
     // A link to a folder opens like one.
     bool linkToFolder = false;
     QString linkTarget;
+    // Which version of the file this is, where the server says (S3's
+    // ETag): carrying on is only safe into the same one.
+    QString version;
     // Filled in by stat() only, for Info: owner, group and a description
     // of the type ("PNG image").
     QString owner, group, kind;

@@ -19,8 +19,10 @@ qint64 now() {
     return QDateTime::currentMSecsSinceEpoch();
 }
 
+// A whole UUID: eight hex digits collide about once in four batches of
+// 50,000 files, and the journal would keep only one of the two.
 QString newId() {
-    return QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    return QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
 
 } // namespace
@@ -58,6 +60,7 @@ TransferEngine::TransferEngine(Ends ends, const QString &journalPath, QObject *p
     m_clock.start();
     m_ticker.setInterval(100);
     connect(&m_ticker, &QTimer::timeout, this, &TransferEngine::tick);
+    connect(&m_journal, &Journal::failed, this, &TransferEngine::journalFailed);
     m_journal.load([this](const QList<JournalRow> &rows, const QHash<QString, int> &batches) { restore(rows, batches); });
 }
 
@@ -138,6 +141,7 @@ void TransferEngine::save(const Job *j) {
     row.state = j->state == Paused ? Paused : j->state == Failed ? Failed : Queued;
     row.size = j->plan.size;
     row.modified = j->plan.modified;
+    row.version = j->plan.version;
     row.partial = j->plan.partial;
     row.checkpoint = j->plan.checkpoint;
     row.conflict = int(j->plan.conflict);
@@ -158,8 +162,8 @@ void TransferEngine::restore(const QList<JournalRow> &rows, const QHash<QString,
         j->sourcePath = row.sourcePath;
         j->dest = row.dest;
         j->destPath = row.destPath;
-        j->plan = {row.id, row.sourcePath, row.destPath, row.size, row.modified, row.partial, row.checkpoint,
-                   ConflictChoice(std::clamp(row.conflict, 0, 4))};
+        j->plan = {row.id,      row.sourcePath, row.destPath,   row.size, row.modified,
+                   row.version, row.partial,   row.checkpoint, ConflictChoice(std::clamp(row.conflict, 0, 4))};
         j->size = row.size;
         j->done = j->lastDone = row.checkpoint;
         j->note = row.note;
@@ -334,7 +338,7 @@ void TransferEngine::start(Job *j, TransferSlot *slot) {
                 return;
             }
             const CheckpointSink sink = [self, id, byId](const QString &target, const QString &partial, qint64 landed,
-                                                          qint64 size, qint64 modified) {
+                                                          qint64 size, qint64 modified, const QString &version) {
                 QMetaObject::invokeMethod(
                     self.data(),
                     [=] {
@@ -347,9 +351,17 @@ void TransferEngine::start(Job *j, TransferSlot *slot) {
                         j->plan.checkpoint = landed;
                         j->plan.size = size;
                         j->plan.modified = modified;
+                        j->plan.version = version;
                         j->size = size;
                         j->target = target;
-                        self->m_journal.checkpoint(id, partial, landed, size, modified);
+                        // A Keep both name is where it goes from now on, so a
+                        // pause, a cancel or a restart all find it there.
+                        if (target != j->destPath) {
+                            j->destPath = j->plan.destPath = target;
+                            self->save(j);
+                        } else {
+                            self->m_journal.checkpoint(id, partial, landed, size, modified, version);
+                        }
                         if (!j->writing) {
                             // The conflict is settled: the row appears in the
                             // destination pane now.
@@ -376,7 +388,7 @@ void TransferEngine::startScan(Job *j, TransferSlot *slot) {
     emit arrivalsChanged();
     const QString id = j->id, source = j->source, dest = j->dest, from = j->sourcePath, to = j->destPath;
     const CancelToken token = j->token;
-    auto result = std::make_shared<QPair<FsError, int>>();
+    auto result = std::make_shared<QPair<FsError, ScanSkips>>();
     QPointer<TransferEngine> self(this);
     const auto byId = [this](const QString &id) -> Job * {
         for (const auto &j : m_jobs)
@@ -395,7 +407,7 @@ void TransferEngine::startScan(Job *j, TransferSlot *slot) {
                 result->first = FsError(FsError::NotFound, TransferEngine::tr("That server is no longer in Airlift."));
                 return;
             }
-            int skipped = 0;
+            ScanSkips skipped;
             result->first = runScan(
                 *fromFs, *toFs, from, to,
                 [=](const QList<FoundFile> &files) {
@@ -418,6 +430,9 @@ void TransferEngine::startScan(Job *j, TransferSlot *slot) {
 }
 
 void TransferEngine::found(Job *scan, const QList<FoundFile> &files) {
+    // Found before a cancel reached the scan: nothing more of it is sent.
+    if (scan->token.state() == CancelToken::Cancelled)
+        return;
     Batch &batch = m_batches[scan->batch];
     for (const FoundFile &file : files) {
         // Carrying on after a quit, a file found before is already queued.
@@ -446,12 +461,20 @@ void TransferEngine::found(Job *scan, const QList<FoundFile> &files) {
     schedule();
 }
 
-void TransferEngine::scanned(Job *scan, const FsError &error, int skipped) {
+void TransferEngine::scanned(Job *scan, const FsError &error, const ScanSkips &skipped) {
     scan->slot = nullptr;
     scan->scanning = false;
-    if (skipped > 0)
-        scan->note = tr("Left out %Ln items: links to folders and special files aren't sent.", "", skipped);
-    if (scan->token.state() == CancelToken::Suspended) {
+    QStringList notes;
+    if (skipped.special > 0)
+        notes << tr("Left out %Ln items: links to folders and special files aren't sent.", "", skipped.special);
+    if (skipped.unusable > 0)
+        notes << tr("Left out %Ln items whose names would reach outside the folder.", "", skipped.unusable);
+    scan->note = notes.join(QLatin1Char(' '));
+    if (scan->token.state() == CancelToken::Cancelled) {
+        // Cancelled while scanning: its files went with it, and it never landed.
+        m_journal.remove({scan->id});
+        remove(scan);
+    } else if (scan->token.state() == CancelToken::Suspended) {
         scan->scanning = true;
         setState(scan, m_quitting ? Queued : Paused);
         save(scan);
@@ -620,6 +643,10 @@ void TransferEngine::finishBatch(const QString &id) {
     const bool anyLeft = std::any_of(m_jobs.begin(), m_jobs.end(), [&](const auto &j) { return j->batch == id; });
     if (!anyLeft)
         m_journal.removeBatch(id);
+    // Cancelled, it has nothing to report: "Sent 3 items" would read as
+    // though the whole of it went.
+    if (batch.failed == 0 && batch.cancelled > 0)
+        return;
     const QString to = endLabel(batch.dest, batch.destFolder);
     QString text;
     if (batch.failed > 0)
@@ -745,6 +772,8 @@ void TransferEngine::cancel(int row) {
         for (int i = int(m_jobs.size()) - 1; i >= 0; --i)
             if (m_jobs[i]->parent == j->id)
                 cancel(i);
+    if (m_batches.contains(j->batch))
+        ++m_batches[j->batch].cancelled;
     if (j->slot) {
         j->token.cancel();
         return;

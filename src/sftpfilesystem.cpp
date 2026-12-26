@@ -283,7 +283,8 @@ FsError SftpFileSystem::open(const CancelToken &token) {
     m_jump = new JumpContext;
     m_jump->settings = m_settings;
     m_jump->prompter = m_prompter;
-    m_jump->token = token;
+    // Its own token: close() cancels it, never the request's.
+    m_jump->token = token.child();
     for (ssh_jump_callbacks_struct &callbacks : m_jump->callbacks) {
         callbacks = {m_jump, jumpBeforeConnection, jumpVerifyKnownHost, nullptr};
         ssh_options_set(m_session, SSH_OPTIONS_PROXYJUMP_CB_LIST_APPEND, &callbacks);
@@ -1062,7 +1063,9 @@ public:
         : m_fs(fs), m_file(file), m_folder(std::move(folder)), m_written(std::move(written)), m_direct(direct),
           m_modified(modified), m_generation(fs->m_generation), m_sent(offset), m_landed(offset), m_note(std::move(note)) {
         sftp_limits_t limits = sftp_limits(fs->m_sftp);
-        m_chunk = limits ? std::clamp<qint64>(qint64(limits->max_write_length), 16384, 256 * 1024) : 32768;
+        // Never more than the server takes: libssh would cut each request
+        // short to its limit.
+        m_chunk = limits && limits->max_write_length > 0 ? std::min<qint64>(qint64(limits->max_write_length), 256 * 1024) : 32768;
         sftp_limits_free(limits);
     }
     ~SftpWriteStream() override { abort(false); }
@@ -1115,9 +1118,20 @@ public:
                 return error;
             if (!alive())
                 return m_fs->lost();
-            sftp_close(m_file);
+            const int closed = sftp_close(m_file);
             m_file = nullptr;
+            if (closed != SSH_NO_ERROR)
+                return m_fs->sftpError(SftpFileSystem::Op::Write, writtenPath());
             const QByteArray written = writtenPath().toUtf8();
+            // What the server holds, checked before it replaces anything.
+            if (!m_direct) {
+                if (sftp_attributes held = sftp_stat(m_fs->m_sftp, written.constData())) {
+                    const qint64 size = qint64(held->size);
+                    sftp_attributes_free(held);
+                    if (size != m_sent)
+                        return arrivedShort(path, size, m_sent);
+                }
+            }
             sftp_attributes_struct attributes{};
             attributes.flags = SSH_FILEXFER_ATTR_PERMISSIONS;
             attributes.permissions = mode ? mode & 07777 : 0644;
@@ -1192,18 +1206,25 @@ private:
     QString writtenPath() const { return Paths::join(m_folder, m_written); }
     void addNote(const QString &note) { m_note = m_note.isEmpty() ? note : m_note + QLatin1Char(' ') + note; }
 
-    // libssh has copied `data` into its packet by the time this returns.
+    // libssh has copied `data` into its packet by the time this returns. It
+    // may take less than asked (its cap is the server's limit): what it
+    // took is what counts, and the rest goes in the next request.
     FsError send(const char *data, qint64 size) {
-        if (!alive())
-            return m_fs->lost();
-        if (int(m_inflight.size()) >= Window)
-            if (const FsError error = waitOne(); error.failed())
-                return error;
-        sftp_aio aio = nullptr;
-        if (sftp_aio_begin_write(m_file, data, size_t(size), &aio) == SSH_ERROR)
-            return m_fs->sftpError(SftpFileSystem::Op::Write, writtenPath());
-        m_sent += size;
-        m_inflight.push_back({aio, m_sent});
+        while (size > 0) {
+            if (!alive())
+                return m_fs->lost();
+            if (int(m_inflight.size()) >= Window)
+                if (const FsError error = waitOne(); error.failed())
+                    return error;
+            sftp_aio aio = nullptr;
+            const ssize_t took = sftp_aio_begin_write(m_file, data, size_t(size), &aio);
+            if (took == SSH_ERROR || took <= 0)
+                return m_fs->sftpError(SftpFileSystem::Op::Write, writtenPath());
+            m_sent += took;
+            m_inflight.push_back({aio, m_sent});
+            data += took;
+            size -= took;
+        }
         return {};
     }
     // Requests are answered in order, so what has landed is everything up

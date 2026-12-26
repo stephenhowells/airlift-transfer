@@ -27,7 +27,16 @@ struct Statement {
         return *this;
     }
     bool step() { return statement && sqlite3_step(statement) == SQLITE_ROW; }
-    QString text(int i) const { return QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(statement, i))); }
+    // A write: true once it is done.
+    bool run() {
+        const int rc = statement ? sqlite3_step(statement) : SQLITE_ERROR;
+        return rc == SQLITE_DONE || rc == SQLITE_ROW;
+    }
+    // With its length: an S3 path may hold Airlift's NUL marker.
+    QString text(int i) const {
+        const char *bytes = reinterpret_cast<const char *>(sqlite3_column_text(statement, i));
+        return QString::fromUtf8(bytes, sqlite3_column_bytes(statement, i));
+    }
     qint64 number(int i) const { return sqlite3_column_int64(statement, i); }
 };
 
@@ -65,6 +74,9 @@ Journal::Journal(const QString &path, QObject *parent) : QObject(parent) {
                      " checkpoint INTEGER NOT NULL, conflict INTEGER NOT NULL, note TEXT NOT NULL,"
                      " attempts INTEGER NOT NULL, error TEXT NOT NULL, parent TEXT NOT NULL);",
                      nullptr, nullptr, nullptr);
+        // Added after the first journals were written; fails harmlessly
+        // once the column is there.
+        sqlite3_exec(m_db, "ALTER TABLE transfer ADD COLUMN version TEXT NOT NULL DEFAULT ''", nullptr, nullptr, nullptr);
     });
 }
 
@@ -90,6 +102,14 @@ void Journal::post(std::function<void(sqlite3 *)> work) {
         Qt::QueuedConnection);
 }
 
+void Journal::write(std::function<bool(sqlite3 *)> work) {
+    post([this, work = std::move(work)](sqlite3 *db) {
+        // Said once: the transfers go on, but won't carry on after a restart.
+        if ((!db || !work(db)) && !m_failed.exchange(true))
+            QMetaObject::invokeMethod(this, &Journal::failed, Qt::QueuedConnection);
+    });
+}
+
 void Journal::flush() {
     QSemaphore done;
     post([&done](sqlite3 *) { done.release(); });
@@ -102,7 +122,7 @@ void Journal::load(std::function<void(const QList<JournalRow> &, const QHash<QSt
         QHash<QString, int> batches;
         if (db) {
             Statement select(db, "SELECT id, batch, position, kind, source, source_path, dest, dest_path, state, size,"
-                                 " modified, partial, checkpoint, conflict, note, attempts, error, parent"
+                                 " modified, partial, checkpoint, conflict, note, attempts, error, parent, version"
                                  " FROM transfer ORDER BY position");
             while (select.step()) {
                 JournalRow row;
@@ -123,6 +143,7 @@ void Journal::load(std::function<void(const QList<JournalRow> &, const QHash<QSt
                 row.note = select.text(14);
                 row.attempts = int(select.number(15));
                 row.error = select.text(16);
+                row.version = select.text(18);
                 row.parent = select.text(17);
                 rows << row;
             }
@@ -135,12 +156,10 @@ void Journal::load(std::function<void(const QList<JournalRow> &, const QHash<QSt
 }
 
 void Journal::save(const JournalRow &row) {
-    post([row](sqlite3 *db) {
-        if (!db)
-            return;
-        Statement(db, "INSERT OR REPLACE INTO transfer (id, batch, position, kind, source, source_path, dest, dest_path,"
-                      " state, size, modified, partial, checkpoint, conflict, note, attempts, error, parent)"
-                      " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)")
+    write([row](sqlite3 *db) {
+        return Statement(db, "INSERT OR REPLACE INTO transfer (id, batch, position, kind, source, source_path, dest, dest_path,"
+                      " state, size, modified, partial, checkpoint, conflict, note, attempts, error, parent, version)"
+                      " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)")
             .bind(1, row.id)
             .bind(2, row.batch)
             .bind(3, qint64(row.position))
@@ -159,45 +178,40 @@ void Journal::save(const JournalRow &row) {
             .bind(16, qint64(row.attempts))
             .bind(17, row.error)
             .bind(18, row.parent)
-            .step();
+            .bind(19, row.version)
+            .run();
     });
 }
 
-void Journal::checkpoint(const QString &id, const QString &partial, qint64 checkpoint, qint64 size, qint64 modified) {
-    post([=](sqlite3 *db) {
-        if (!db)
-            return;
-        Statement(db, "UPDATE transfer SET partial = ?2, checkpoint = ?3, size = ?4, modified = ?5 WHERE id = ?1")
+void Journal::checkpoint(const QString &id, const QString &partial, qint64 checkpoint, qint64 size, qint64 modified,
+                         const QString &version) {
+    write([=](sqlite3 *db) {
+        return Statement(db, "UPDATE transfer SET partial = ?2, checkpoint = ?3, size = ?4, modified = ?5, version = ?6 WHERE id = ?1")
             .bind(1, id)
             .bind(2, partial)
             .bind(3, checkpoint)
             .bind(4, size)
             .bind(5, modified)
-            .step();
+            .bind(6, version)
+            .run();
     });
 }
 
 void Journal::remove(const QStringList &ids) {
-    post([ids](sqlite3 *db) {
-        if (!db)
-            return;
-        sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr);
+    write([ids](sqlite3 *db) {
+        bool ok = sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK;
         for (const QString &id : ids)
-            Statement(db, "DELETE FROM transfer WHERE id = ?1").bind(1, id).step();
-        sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+            ok = Statement(db, "DELETE FROM transfer WHERE id = ?1").bind(1, id).run() && ok;
+        return sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK && ok;
     });
 }
 
 void Journal::saveBatch(const QString &id, int conflict) {
-    post([id, conflict](sqlite3 *db) {
-        if (db)
-            Statement(db, "INSERT OR REPLACE INTO batch (id, conflict) VALUES (?1, ?2)").bind(1, id).bind(2, qint64(conflict)).step();
+    write([id, conflict](sqlite3 *db) {
+        return Statement(db, "INSERT OR REPLACE INTO batch (id, conflict) VALUES (?1, ?2)").bind(1, id).bind(2, qint64(conflict)).run();
     });
 }
 
 void Journal::removeBatch(const QString &id) {
-    post([id](sqlite3 *db) {
-        if (db)
-            Statement(db, "DELETE FROM batch WHERE id = ?1").bind(1, id).step();
-    });
+    write([id](sqlite3 *db) { return Statement(db, "DELETE FROM batch WHERE id = ?1").bind(1, id).run(); });
 }

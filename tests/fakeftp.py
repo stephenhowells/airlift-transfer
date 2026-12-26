@@ -35,7 +35,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ACTIONS = {"reply", "drop", "drop-data", "slow"}
+ACTIONS = {"reply", "drop", "drop-data", "slow", "short-store"}
 TRANSFERS = {"RETR", "STOR", "APPE", "LIST", "NLST", "MLSD"}
 FEATURES = ("MFMT", "SIZE", "MDTM", "REST", "UTF8", "EPSV")
 # Commands that exist only while their feature is on; off, they are unknown.
@@ -204,6 +204,9 @@ class FakeFtp:
         self.rename_overwrite = bool(cfg.get("renameOverwrite", True))
         self.upload_only = [resolve("/", p) for p in cfg.get("uploadOnly") or []]
         self.rest_stor = bool(cfg.get("restStor", True))
+        # {folder: [name, ...]}: names a hostile server adds to a folder's
+        # MLSD listing, such as "../../x", as files of five bytes.
+        self.extra_names = {resolve("/", k): v for k, v in (cfg.get("extraNames") or {}).items()}
         self.ctx = self.data_ctx = None
         if self.tls != "none":
             self.ctx = tls_context(cfg["cert"], cfg["key"])
@@ -669,7 +672,9 @@ class Session:
         parent = local if vpath == "/" else os.path.dirname(local)
         lines = [mlsx_facts(os.stat(local), local, "cdir") + " .",
                  mlsx_facts(os.stat(parent), parent, "pdir") + " .."]
-        self.send_lines(lines + [mlsx_facts(st, path) + " " + name for name, path, st in rows])
+        extra = ["type=file;size=5;modify=20260101000000;perm=adfrw; " + name
+                 for name in self.fake.extra_names.get(vpath, [])]
+        self.send_lines(lines + [mlsx_facts(st, path) + " " + name for name, path, st in rows] + extra)
 
     def cmd_MLST(self, arg):
         vpath, local = self.readable(arg)
@@ -780,6 +785,8 @@ class Session:
             f = open(local, "ab" if append else "r+b" if offset else "wb")
         except OSError:
             raise FtpError(553, "Could not create file.")
+        # A faulty disk or server: keeps only the first bytes, yet says 226.
+        keep = self.fault["bytes"] if self.fault and self.fault["action"] == "short-store" else None
         with f:
             f.seek(offset)
 
@@ -790,7 +797,7 @@ class Session:
                         chunk = conn.recv(65536 if limit is None else min(65536, limit - got))
                         if not chunk:
                             break
-                        f.write(chunk)
+                        f.write(chunk if keep is None else chunk[:max(0, keep - got)])
                         got += len(chunk)
                 finally:
                     f.flush()  # before the 226 or 426, so a test reading the file sees it all

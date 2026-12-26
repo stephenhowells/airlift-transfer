@@ -447,6 +447,7 @@ FsError S3FileSystem::stat(const QString &path, FileEntry &entry, const CancelTo
                                               : QDateTime::fromString(QString::fromLatin1(head.headers.value("last-modified")), Qt::RFC2822Date)
                                                     .toMSecsSinceEpoch();
             entry.kind = QString::fromUtf8(head.headers.value("content-type"));
+            entry.version = QString::fromLatin1(head.headers.value("etag"));
             return {};
         }
         if (head.status != 404)

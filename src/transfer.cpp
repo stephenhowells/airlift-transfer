@@ -22,6 +22,12 @@ struct Transfer {
     Q_DECLARE_TR_FUNCTIONS(Transfer)
 };
 
+// A server's name such as ".." would put the file outside the folder.
+FsError outside(const QString &path) {
+    return FsError(FsError::NotSupported, Transfer::tr("%1 can't be sent here: its name would reach outside the folder.")
+                                              .arg(FileEntry::visibleName(Paths::name(path))));
+}
+
 // The first name beside `path` that nothing has, for Keep both.
 FsError freeName(FileSystem &dest, QString &path, const CancelToken &token) {
     const QString folder = Paths::parent(path), name = Paths::name(path);
@@ -51,6 +57,8 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
         return out;
     };
 
+    if (dest.capabilities().has(Capabilities::RealFolders) && !Paths::confined(plan.destPath))
+        return failed(outside(plan.destPath));
     FileEntry src;
     if (const FsError error = source.stat(plan.sourcePath, src, token); error.failed())
         return failed(error);
@@ -62,7 +70,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
     out.source = src;
     out.size = src.size;
     out.modified = src.modified;
-    const bool unchanged = plan.size == src.size && plan.modified == src.modified;
+    const bool unchanged = plan.size == src.size && plan.modified == src.modified && plan.version == src.version;
     QString partial = plan.partial;
     // A changed source starts again, in the same partial if it is still there.
     qint64 offset = unchanged && !partial.isEmpty() ? plan.checkpoint : 0;
@@ -106,11 +114,22 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
     WriteOptions options{target, plan.id, direct ? QString() : partial, direct ? 0 : offset, src.modified, direct, replace, expected};
     if (direct)
         offset = 0;
+    // The source opens first: a direct write starts by cutting the file it
+    // replaces, which a source that can't be read must never cause.
+    std::unique_ptr<ReadStream> reader;
+    if (const FsError opened = source.openRead(plan.sourcePath, offset, reader, token); opened.failed())
+        return failed(opened);
     std::unique_ptr<WriteStream> writer;
     FsError error = dest.openWrite(options, writer, token);
     if (error.kind == FsError::SourceChanged && !options.partial.isEmpty()) {
         options.partial.clear();
-        options.offset = offset = 0;
+        options.offset = 0;
+        if (offset != 0) {
+            offset = 0;
+            reader.reset();
+            if (const FsError opened = source.openRead(plan.sourcePath, 0, reader, token); opened.failed())
+                return failed(opened);
+        }
         error = dest.openWrite(options, writer, token);
     }
     if (error.failed())
@@ -119,7 +138,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
     // Kept at once, so a crash before the first checkpoint still finds it.
     out.partial = writer->partial();
     out.checkpoint = offset;
-    checkpoint(target, out.partial, offset, src.size, src.modified);
+    checkpoint(target, out.partial, offset, src.size, src.modified, src.version);
 
     const auto stop = [&](const FsError &error) {
         qint64 landed = 0;
@@ -132,7 +151,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
             if (!writer->flush(landed, CancelToken()).failed()) {
                 out.partial = writer->partial();
                 out.checkpoint = landed;
-                checkpoint(target, out.partial, landed, src.size, src.modified);
+                checkpoint(target, out.partial, landed, src.size, src.modified, src.version);
             }
             writer->abort(true);
         } else {
@@ -143,9 +162,6 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
         return failed(error);
     };
 
-    std::unique_ptr<ReadStream> reader;
-    if (const FsError opened = source.openRead(plan.sourcePath, offset, reader, token); opened.failed())
-        return stop(opened);
     progress.total = expected;
     progress.done = offset;
     QByteArray buffer(BufferSize, Qt::Uninitialized);
@@ -172,7 +188,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
             // Some partials only get their name once the first bytes land.
             out.partial = writer->partial();
             out.checkpoint = landed;
-            checkpoint(target, out.partial, landed, src.size, src.modified);
+            checkpoint(target, out.partial, landed, src.size, src.modified, src.version);
             sinceCheckpoint = 0;
             clock.restart();
         }
@@ -200,7 +216,9 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
     if (error.failed()) {
         out.result = TransferOutcome::Failed;
         out.error = error;
-        if (error.kind != FsError::PermissionDenied || direct)
+        // Written directly, a file that was there would be cut first and
+        // lost if the copy then failed: only a new one goes in that way.
+        if (error.kind != FsError::PermissionDenied || direct || replace)
             return stop(error);
         writer->abort(false);
         out.partial.clear();
@@ -222,10 +240,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
     // Only a regular file's size can be checked: a link may point elsewhere.
     if (arrived.type == FileEntry::File && arrived.size != sent) {
         out.result = TransferOutcome::Failed;
-        out.error = FsError(FsError::Integrity, Transfer::tr("%1 arrived with %2 bytes instead of %3. Send it again.")
-                                                    .arg(FileEntry::visibleName(Paths::name(target)))
-                                                    .arg(arrived.size)
-                                                    .arg(sent));
+        out.error = arrivedShort(target, arrived.size, sent);
         return out;
     }
     out.result = TransferOutcome::Done;
@@ -233,6 +248,13 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
 }
 
 } // namespace
+
+FsError arrivedShort(const QString &path, qint64 got, qint64 expected) {
+    return FsError(FsError::Integrity, Transfer::tr("%1 arrived with %2 bytes instead of %3. Send it again.")
+                                           .arg(FileEntry::visibleName(Paths::name(path)))
+                                           .arg(got)
+                                           .arg(expected));
+}
 
 QString numberedName(const QString &name, int n) {
     static const QStringList doubled{QStringLiteral(".tar.gz"), QStringLiteral(".tar.bz2"), QStringLiteral(".tar.xz"),
@@ -273,7 +295,9 @@ TransferOutcome runTransfer(FileSystem &source, FileSystem &dest, const Transfer
 }
 
 FsError runScan(FileSystem &source, FileSystem &dest, const QString &sourceFolder, const QString &destFolder,
-                const std::function<void(const QList<FoundFile> &)> &found, int &skipped, const CancelToken &token) {
+                const std::function<void(const QList<FoundFile> &)> &found, ScanSkips &skipped, const CancelToken &token) {
+    if (dest.capabilities().has(Capabilities::RealFolders) && !Paths::confined(destFolder))
+        return outside(destFolder);
     QList<QPair<QString, QString>> folders{{sourceFolder, destFolder}};
     while (!folders.isEmpty()) {
         const auto [from, to] = folders.takeFirst();
@@ -281,7 +305,12 @@ FsError runScan(FileSystem &source, FileSystem &dest, const QString &sourceFolde
             FileEntry entry;
             if (FsError looked = dest.stat(to, entry, token); looked.failed())
                 return looked;
-            if (!entry.isFolder())
+            // A link is never followed: it could lead out of the chosen folder.
+            if (entry.type == FileEntry::Link)
+                return FsError(FsError::Exists, Transfer::tr("There's a link named %1 here. Airlift doesn't send into a folder "
+                                                             "through a link; remove it, or choose another place.")
+                                                    .arg(FileEntry::visibleName(Paths::name(to))));
+            if (entry.type != FileEntry::Folder)
                 return FsError(FsError::Exists, Transfer::tr("There's a file named %1 here, so a folder can't go in its place.")
                                                     .arg(FileEntry::visibleName(Paths::name(to))));
         } else if (made.failed()) {
@@ -292,13 +321,18 @@ FsError runScan(FileSystem &source, FileSystem &dest, const QString &sourceFolde
             return listed;
         QList<FoundFile> files;
         for (const FileEntry &entry : std::as_const(listing.entries)) {
+            // A server's names are untrusted: "../x" would land outside.
+            if (!Paths::usable(entry.name)) {
+                ++skipped.unusable;
+                continue;
+            }
             const QString path = Paths::join(from, entry.name), target = Paths::join(to, entry.name);
             if (entry.type == FileEntry::Folder)
                 folders << qMakePair(path, target);
             else if (entry.type == FileEntry::File || (entry.type == FileEntry::Link && !entry.linkToFolder))
                 files << FoundFile{path, target, entry.size, entry.modified};
             else
-                ++skipped;
+                ++skipped.special;
         }
         if (!files.isEmpty())
             found(files);

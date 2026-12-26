@@ -388,6 +388,8 @@ public:
             const struct timespec times[2] = {{0, UTIME_OMIT}, {time_t(m_modified / 1000), long(m_modified % 1000) * 1000000}};
             ::futimens(m_fd, times);
         }
+        if (struct stat st; !m_direct && ::fstat(m_fd, &st) == 0 && st.st_size != m_size)
+            return arrivedShort(path, st.st_size, m_size);
         if (!m_direct) {
             const QByteArray partial = QFile::encodeName(m_written);
             const int rc = replace ? ::renameat(m_folder, partial.constData(), m_folder, name.constData())

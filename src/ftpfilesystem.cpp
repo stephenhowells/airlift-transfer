@@ -983,6 +983,9 @@ public:
         if (code != CURLE_OK)
             return m_fs->failure(*m_request, code, FtpFileSystem::Op::Write, m_written);
         m_landed = m_sent;
+        // What the server holds, checked before it replaces anything.
+        if (FileEntry held; !m_direct && !m_fs->stat(m_written, held, token).failed() && held.size != m_sent)
+            return arrivedShort(path, held.size, m_sent);
         if (m_modified > 0 && m_fs->m_mfmt)
             m_fs->quote({QStringLiteral("*MFMT ") + stampOf(m_modified) + QLatin1Char(' ') + m_written}, FtpFileSystem::Op::Write,
                         m_written, token);
@@ -1039,24 +1042,35 @@ private:
             if (taken.kind != FsError::NotFound)
                 return taken;
         }
-        const QStringList move{QString::fromUtf8(command(QStringLiteral("RNFR"), m_written)),
-                               QString::fromUtf8(command(QStringLiteral("RNTO"), path))};
-        FsError error = m_fs->quote(move, FtpFileSystem::Op::Rename, path, token);
+        QList<QByteArray> replies;
+        FsError error = m_fs->quote(moving(m_written, path), FtpFileSystem::Op::Rename, path, token, &replies);
         if (!error.failed() || !replace || error.kind == FsError::Cancelled)
             return error;
-        // Many servers won't rename onto a file: delete it, then rename.
+        // Many servers won't rename onto a file. Only that refusal (RNFR
+        // taken, RNTO refused) moves the old one aside, and it comes back
+        // if the new one can't take its place: never is neither left.
+        if (replies.size() != 2 || !replies[0].startsWith("350") || !replies[1].startsWith('5'))
+            return error;
         FileEntry there;
-        if (m_fs->stat(path, there, token).failed() || there.isFolder())
+        if (m_fs->stat(path, there, token).failed() || there.type != FileEntry::File)
             return error;
-        if (const FsError deleted = m_fs->quote({QString::fromUtf8(command(QStringLiteral("DELE"), path))}, FtpFileSystem::Op::Delete,
-                                                path, token);
-            deleted.failed())
+        const QString aside = Paths::join(Paths::parent(path), partialName(Paths::name(path), QStringLiteral("previous")));
+        if (m_fs->quote(moving(path, aside), FtpFileSystem::Op::Rename, path, token).failed())
             return error;
-        error = m_fs->quote(move, FtpFileSystem::Op::Rename, path, token);
-        if (!error.failed())
-            addNote(FtpFileSystem::tr("The server wouldn't rename the finished file over the old one, so Airlift deleted "
-                                       "the old one first: for a moment, neither was there."));
+        error = m_fs->quote(moving(m_written, path), FtpFileSystem::Op::Rename, path, token);
+        if (error.failed()) {
+            m_fs->quote(moving(aside, path), FtpFileSystem::Op::Rename, path, CancelToken());
+            return error;
+        }
+        m_fs->quote({QStringLiteral("*") + QString::fromUtf8(command(QStringLiteral("DELE"), aside))}, FtpFileSystem::Op::Delete, aside,
+                    token);
+        addNote(FtpFileSystem::tr("The server wouldn't rename the finished file over the old one, so Airlift moved the old "
+                                  "one aside first: for a moment, neither was there."));
         return error;
+    }
+
+    static QStringList moving(const QString &from, const QString &to) {
+        return {QString::fromUtf8(command(QStringLiteral("RNFR"), from)), QString::fromUtf8(command(QStringLiteral("RNTO"), to))};
     }
 
     FtpFileSystem *m_fs;

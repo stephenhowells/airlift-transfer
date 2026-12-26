@@ -104,6 +104,9 @@ signals:
     void folderChanged(const QString &source, const QString &folder);
     // A batch is over: one line to say so, for a desktop notification.
     void batchFinished(const QString &text, bool failures);
+    // The journal can't be written: transfers go on, but won't carry on
+    // after a restart. Once only.
+    void journalFailed();
     void loaded();
 
 private:
@@ -111,7 +114,7 @@ private:
     struct Batch {
         QString id, dest, destFolder;
         ConflictChoice conflict = ConflictChoice::Ask;
-        int sent = 0, failed = 0, items = 0;
+        int sent = 0, failed = 0, items = 0, cancelled = 0;
         QString firstName;
         // Each note a finished item had, once: a finished item leaves the
         // list, so its notes are said in the batch's message.
@@ -129,7 +132,7 @@ private:
     void start(Job *job, TransferSlot *slot);
     void startScan(Job *job, TransferSlot *slot);
     void finished(Job *job, const TransferOutcome &outcome);
-    void scanned(Job *job, const FsError &error, int skipped);
+    void scanned(Job *job, const FsError &error, const ScanSkips &skipped);
     void found(Job *job, const QList<FoundFile> &files);
     void setState(Job *job, State state);
     void remove(Job *job);

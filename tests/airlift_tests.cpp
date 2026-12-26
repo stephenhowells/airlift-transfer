@@ -271,12 +271,14 @@ struct LocalSend {
         LocalFileSystem source, dest;
         TransferProgress progress;
         CancelToken token;
-        const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified) {
+        const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified,
+                                const QString &version) {
             checkpoints << landed;
             plan.partial = partial;
             plan.checkpoint = landed;
             plan.size = size;
             plan.modified = modified;
+            plan.version = version;
             if (stopAt >= 0 && landed > stopAt)
                 suspend ? token.suspend() : token.cancel();
         };
@@ -1789,6 +1791,45 @@ private slots:
         QCOMPARE(sha256(dir.filePath("to/site/css/app.css")), sha256(dir.filePath("from/site/css/app.css")));
     }
 
+    // Cancelling a folder while it is still being scanned stops it: no file
+    // found after the cancel is sent, and it reports nothing as sent.
+    void aFolderCancelledWhileScanningSendsNothingMore() {
+        QTemporaryDir dir;
+        for (int i = 0; i < 60; ++i) {
+            QDir(dir.path()).mkpath(QString("from/site/page%1").arg(i));
+            write(dir.filePath(QString("from/site/page%1/index.html").arg(i)), "hi\n");
+        }
+        QDir(dir.path()).mkpath("to");
+        // Each folder takes a while to list, so the cancel lands mid-scan.
+        struct SlowList : LocalFileSystem {
+            FsError list(const QString &path, ListSink &sink, const CancelToken &token) override {
+                QThread::msleep(30);
+                return LocalFileSystem::list(path, sink, token);
+            }
+        };
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"), [] { return std::make_unique<SlowList>(); });
+        QStringList finished, landed;
+        connect(engine.get(), &TransferEngine::batchFinished, engine.get(), [&](const QString &text, bool) { finished << text; });
+        connect(engine.get(), &TransferEngine::folderChanged, engine.get(), [&](const QString &, const QString &folder) { landed << folder; });
+        QTRY_VERIFY(engine->idle());
+        engine->add("", dir.filePath("from"), {{"site", true}}, "", dir.filePath("to"));
+        QTRY_VERIFY(engine->data(engine->index(0), TransferEngine::FoundRole).toInt() >= 3);
+        // The scan goes on finding files while this thread is busy; they
+        // wait in the queue behind the cancel.
+        QThread::msleep(300);
+        const int foundAtCancel = engine->data(engine->index(0), TransferEngine::FoundRole).toInt();
+        engine->cancel(0);
+        QTRY_COMPARE(engine->rowCount(), 0);
+        QTest::qWait(600);
+        QCOMPARE(engine->rowCount(), 0);
+        QVERIFY2(finished.isEmpty(), qPrintable(finished.join(" | ")));
+        QVERIFY2(!landed.contains(dir.filePath("to")), "the cancelled folder was reported as arrived");
+        int arrived = 0;
+        for (int i = 0; i < 60; ++i)
+            arrived += QFile::exists(dir.filePath(QString("to/site/page%1/index.html").arg(i)));
+        QVERIFY2(arrived <= foundAtCancel, qPrintable(QString("%1 arrived, %2 found by the cancel").arg(arrived).arg(foundAtCancel)));
+    }
+
     // Cancelling a Replace partway leaves the old file as it was and no
     // partial behind; a pause keeps the partial, and carries on from it.
     void aCancelledReplaceLeavesTheOldFile() {
@@ -1900,6 +1941,59 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(engine->rowCount(), 0, 30000);
         QCOMPARE(sha256(dir.filePath("to/paused.iso")), sha256(dir.filePath("paused.iso")));
         QCOMPARE(QDir(dir.filePath("to")).entryList(QDir::Files | QDir::Hidden), QStringList({"paused.iso", "running.iso"}));
+    }
+
+    // A journal that can't be written is said once; the transfers still land.
+    void aJournalThatCantBeWrittenSaysSoOnce() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("to");
+        // A folder where the journal file should be: SQLite opens it, and
+        // every write fails.
+        QDir(dir.path()).mkpath("state/journal.sqlite3");
+        write(dir.filePath("a.txt"), "a\n");
+        write(dir.filePath("b.txt"), "b\n");
+        auto engine = localEngine(dir.filePath("state/journal.sqlite3"));
+        int failures = 0;
+        connect(engine.get(), &TransferEngine::journalFailed, engine.get(), [&] { ++failures; });
+        QTRY_VERIFY(engine->idle());
+        engine->add("", dir.path(), {{"a.txt", false, 2, 0}}, "", dir.filePath("to"));
+        QTRY_COMPARE(engine->rowCount(), 0);
+        engine->add("", dir.path(), {{"b.txt", false, 2, 0}}, "", dir.filePath("to"));
+        QTRY_COMPARE(engine->rowCount(), 0);
+        QTRY_COMPARE(failures, 1);
+        QTest::qWait(300);
+        QCOMPARE(failures, 1);
+        QVERIFY(QFile::exists(dir.filePath("to/a.txt")) && QFile::exists(dir.filePath("to/b.txt")));
+    }
+
+    // A name with a NUL in it (S3 allows one) comes back from the journal
+    // whole, not cut short at the NUL.
+    void theJournalKeepsANulInAName() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("journal.sqlite3");
+        const QString key = QStringLiteral("logs/a") + QChar(0) + QStringLiteral("b.txt");
+        {
+            Journal journal(path);
+            JournalRow row;
+            row.id = "one";
+            row.batch = "batch";
+            row.source = "s3:bucket";
+            row.sourcePath = key;
+            row.destPath = "/tmp/" + key;
+            journal.save(row);
+            journal.flush();
+        }
+        Journal journal(path);
+        QList<JournalRow> rows;
+        bool done = false;
+        journal.load([&](const QList<JournalRow> &loaded, const QHash<QString, int> &) {
+            rows = loaded;
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(rows[0].sourcePath, key);
+        QCOMPARE(rows[0].destPath, "/tmp/" + key);
     }
 
     // The phase 3 gate: the app killed partway through carries on from

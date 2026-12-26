@@ -8,6 +8,7 @@
   "%1 B": "%1 B",
   "%1 can't be put back, because something new has its name.": "%1 can't be put back, because something new has its name.",
   "%1 can't be put back. Check its folder's permissions.": "%1 can't be put back. Check its folder's permissions.",
+  "%1 can't be sent here: its name would reach outside the folder.": "%1 can't be sent here: its name would reach outside the folder.",
   "%1 can't be sent into itself.": "%1 can't be sent into itself.",
   "%1 can't do that.": "%1 can't do that.",
   "%1 can't rename a folder, so Airlift copies its %Ln items to the new name, then deletes the originals.": {
@@ -148,6 +149,7 @@
   "Airlift can't find %1. Check the address.": "Airlift can't find %1. Check the address.",
   "Airlift can't open %1 addresses yet.": "Airlift can't open %1 addresses yet.",
   "Airlift can't read the key file %1. Check that it's there, or choose another.": "Airlift can't read the key file %1. Check that it's there, or choose another.",
+  "Airlift can't save its transfer list, so unfinished transfers won't carry on after a restart.": "Airlift can't save its transfer list, so unfinished transfers won't carry on after a restart.",
   "Airlift couldn't check %1's host key.": "Airlift couldn't check %1's host key.",
   "Airlift couldn't find %1. Check the address and your connection.": "Airlift couldn't find %1. Check the address and your connection.",
   "Airlift couldn't reach %1. Check your connection, or try again later.": "Airlift couldn't reach %1. Check your connection, or try again later.",
@@ -277,6 +279,10 @@
   "Key file": "Key file",
   "Keyboard Shortcuts": "Keyboard Shortcuts",
   "Kind": "Kind",
+  "Left out %Ln items whose names would reach outside the folder.": {
+    "one": "Left out %Ln item whose names would reach outside the folder.",
+    "other": "Left out %Ln items whose names would reach outside the folder."
+  },
   "Left out %Ln items: links to folders and special files aren't sent.": {
     "one": "Left out %Ln item: links to folders and special files aren't sent.",
     "other": "Left out %Ln items: links to folders and special files aren't sent."
@@ -437,12 +443,13 @@
   "The secret access key doesn't match the access key ID. Check both in the server's settings.": "The secret access key doesn't match the access key ID. Check both in the server's settings.",
   "The server dropped the unfinished upload, so it will be sent again.": "The server dropped the unfinished upload, so it will be sent again.",
   "The server sent the %1 key %2. Known hosts: %3.": "The server sent the %1 key %2. Known hosts: %3.",
-  "The server wouldn't rename the finished file over the old one, so Airlift deleted the old one first: for a moment, neither was there.": "The server wouldn't rename the finished file over the old one, so Airlift deleted the old one first: for a moment, neither was there.",
+  "The server wouldn't rename the finished file over the old one, so Airlift moved the old one aside first: for a moment, neither was there.": "The server wouldn't rename the finished file over the old one, so Airlift moved the old one aside first: for a moment, neither was there.",
   "The session token has expired or isn't valid. Type a new one in the server's settings.": "The session token has expired or isn't valid. Type a new one in the server's settings.",
   "The unfinished upload of %1 is incomplete, so it starts again.": "The unfinished upload of %1 is incomplete, so it starts again.",
   "The XDG desktop portal file chooser is not available.": "The XDG desktop portal file chooser is not available.",
   "There are too many copies of %1 here already.": "There are too many copies of %1 here already.",
   "There's a file named %1 here, so a folder can't go in its place.": "There's a file named %1 here, so a folder can't go in its place.",
+  "There's a link named %1 here. Airlift doesn't send into a folder through a link; remove it, or choose another place.": "There's a link named %1 here. Airlift doesn't send into a folder through a link; remove it, or choose another place.",
   "There's already an item named %1 here.": "There's already an item named %1 here.",
   "There's already an item named %1 here. Choose another name.": "There's already an item named %1 here. Choose another name.",
   "There's no bucket named %1, or it's in another account.": "There's no bucket named %1, or it's in another account.",

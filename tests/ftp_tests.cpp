@@ -226,11 +226,13 @@ class FtpTests : public QObject {
             [=](FileSystem &remote, const CancelToken &token) {
                 LocalFileSystem local;
                 TransferProgress progress;
-                const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified) {
+                const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified,
+                                const QString &version) {
                     plan->partial = partial;
                     plan->checkpoint = landed;
                     plan->size = size;
                     plan->modified = modified;
+                    plan->version = version;
                 };
                 *out = up ? runTransfer(local, remote, *plan, progress, sink, token)
                           : runTransfer(remote, local, *plan, progress, sink, token);
@@ -821,17 +823,129 @@ private slots:
         TransferOutcome out = send(*connection, replace, true);
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " " + out.error.detail));
         QCOMPARE(readFile(home + "/notes.txt"), QByteArray("new notes"));
-        QVERIFY2(out.notes.join(" ").contains("deleted the old one first"), qPrintable(out.notes.join(" ")));
+        QVERIFY2(out.notes.join(" ").contains("moved the old one aside first"), qPrintable(out.notes.join(" ")));
+        QCOMPARE(QDir(home).entryList({"*.airlift-part"}, QDir::Files | QDir::Hidden), QStringList());
+
+        // The new file can't take its place: the old one comes back.
+        writeFile(local + "/notes.txt", "newer notes");
+        fake.fault({{"cmd", "RNTO"}, {"action", "reply"}, {"code", 553}, {"after", 2}});
+        replace.id = "up4b";
+        replace.partial.clear();
+        out = send(*connection, replace, true);
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QCOMPARE(readFile(home + "/notes.txt"), QByteArray("new notes"));
+        QCOMPARE(QDir(home).entryList({"*.airlift-part"}, QDir::Files | QDir::Hidden), QStringList());
+
+        // A rename refused for another reason never touches the old file.
+        fake.fault({{"cmd", "RNFR"}, {"action", "reply"}, {"code", 550}, {"times", 2}});
+        replace.id = "up4c";
+        replace.partial.clear();
+        fake.resetLog();
+        out = send(*connection, replace, true);
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QCOMPARE(readFile(home + "/notes.txt"), QByteArray("new notes"));
+        for (const QJsonObject &dele : fake.commands("DELE"))
+            QVERIFY2(!dele["arg"].toString().endsWith("/notes.txt"), qPrintable(dele["arg"].toString()));
 
         TransferPlan drop = plan("up5", local + "/notes.txt", "/home/ana/incoming/notes.txt");
         fake.resetLog();
         out = send(*connection, drop, true);
         QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message + " " + out.error.detail));
-        QCOMPARE(readFile(home + "/incoming/notes.txt"), QByteArray("new notes"));
+        QCOMPARE(readFile(home + "/incoming/notes.txt"), QByteArray("newer notes"));
         QVERIFY2(out.notes.join(" ").contains("Written directly"), qPrintable(out.notes.join(" ")));
         QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
         QVERIFY(fake.commands("RNFR").isEmpty());
         QCOMPARE(QDir(home + "/incoming").entryList(QDir::Files | QDir::Hidden), QStringList{"notes.txt"});
+
+        // Written directly over a file, a source that can't be read leaves
+        // the old one whole: the source opens before anything is cut.
+        QFile::setPermissions(local + "/notes.txt", {});
+        TransferPlan unreadable = plan("up6", local + "/notes.txt", "/home/ana/incoming/notes.txt");
+        unreadable.conflict = ConflictChoice::Replace;
+        out = send(*connection, unreadable, true);
+        QFile::setPermissions(local + "/notes.txt", QFile::ReadOwner | QFile::WriteOwner);
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QCOMPARE(readFile(home + "/incoming/notes.txt"), QByteArray("newer notes"));
+    }
+
+    // A server that keeps only part of an upload yet says it took it all:
+    // the size is checked before the old file is replaced, so it survives.
+    void aShortUploadNeverReplacesTheOldFile() {
+        QTemporaryDir dir;
+        const QString home = makeRoot(dir) + "/home/ana";
+        const QString local = dir.filePath("local");
+        QDir().mkpath(local);
+        writeFile(local + "/notes.txt", "a much longer set of notes");
+        FakeFtp fake(config(dir.filePath("root"), "explicit"), script());
+        MemorySecretStore secrets;
+        Asker asker;
+        asker.accept();
+        Server s = server(fake);
+        secrets.store(s.passwordAccount(), "test", "s3cret");
+        auto connection = open(s, asker, secrets);
+        fake.fault({{"cmd", "STOR"}, {"action", "short-store"}, {"bytes", 6}});
+        TransferPlan replace = plan("short", local + "/notes.txt", "/home/ana/notes.txt");
+        replace.conflict = ConflictChoice::Replace;
+        const TransferOutcome out = send(*connection, replace, true);
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QCOMPARE(out.error.kind, FsError::Integrity);
+        QCOMPARE(readFile(home + "/notes.txt"), QByteArray("hello"));
+        QCOMPARE(QDir(home).entryList({"*.airlift-part"}, QDir::Files | QDir::Hidden), QStringList());
+    }
+
+    // A server's names are hostile: "../../escape.txt" in a folder's listing
+    // is left out of a download rather than written beside the folder, and
+    // a link where a folder goes is never followed.
+    void aHostileServerCantWriteOutsideTheFolder() {
+        QTemporaryDir dir;
+        const QString home = makeRoot(dir) + "/home/ana";
+        QDir().mkpath(home + "/www");
+        writeFile(home + "/www/index.html", "<h1>hi</h1>");
+        writeFile(dir.filePath("root/home/escape.txt"), "gotcha");
+        const QString local = dir.filePath("local");
+        QDir().mkpath(local + "/down");
+        FakeFtp fake(config(dir.filePath("root"), "explicit",
+                            {{"extraNames", QJsonObject{{"/home/ana/www", QJsonArray{"../../escape.txt", "a/b.txt"}}}}}),
+                     script());
+        MemorySecretStore secrets;
+        Asker asker;
+        asker.accept();
+        Server s = server(fake);
+        secrets.store(s.passwordAccount(), "test", "s3cret");
+        auto connection = open(s, asker, secrets);
+        auto found = std::make_shared<QList<FoundFile>>();
+        auto skipped = std::make_shared<ScanSkips>();
+        const auto scan = [=](const QString &to) {
+            return [=](FileSystem &remote, const CancelToken &token) {
+                LocalFileSystem disk;
+                return runScan(remote, disk, "/home/ana/www", to, [=](const QList<FoundFile> &files) { *found << files; }, *skipped,
+                               token);
+            };
+        };
+        FsError error = call(*connection, scan(local + "/down/www"));
+        QVERIFY2(!error.failed(), qPrintable(error.message));
+        QCOMPARE(found->size(), 1);
+        QCOMPARE(found->first().destPath, local + "/down/www/index.html");
+        QCOMPARE(skipped->unusable, 2);
+
+        // Sent on its own (a Try again, say), the same name is refused.
+        TransferPlan plan;
+        plan.id = "h1";
+        plan.sourcePath = "/home/ana/www/../../escape.txt";
+        plan.destPath = local + "/down/www/../../escape.txt";
+        const TransferOutcome out = send(*connection, plan, false);
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QVERIFY2(out.error.message.contains("outside the folder"), qPrintable(out.error.message));
+        QVERIFY(!QFile::exists(local + "/escape.txt") && !QFile::exists(dir.filePath("escape.txt")));
+
+        QDir().mkpath(dir.filePath("elsewhere"));
+        QVERIFY(QFile::link(dir.filePath("elsewhere"), local + "/down/linked"));
+        found->clear();
+        error = call(*connection, scan(local + "/down/linked"));
+        QCOMPARE(error.kind, FsError::Exists);
+        QVERIFY2(error.message.contains("link named linked"), qPrintable(error.message));
+        QVERIFY(found->isEmpty());
+        QVERIFY(QDir(dir.filePath("elsewhere")).isEmpty());
     }
 
     // A server at its limit answers 421 at once: that is too many

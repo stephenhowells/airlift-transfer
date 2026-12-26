@@ -17,11 +17,22 @@ public:
     void cancel() const { m_state->store(Cancelled); }
     // Stop, keeping what is needed to carry on next time (quitting).
     void suspend() const { m_state->store(Suspended); }
-    bool stopped() const { return m_state->load() != Running; }
-    State state() const { return State(m_state->load()); }
+    bool stopped() const { return state() != Running; }
+    State state() const {
+        const int own = m_state->load();
+        return State(own != Running || !m_parent ? own : m_parent->load());
+    }
+    // A token that stops when this one does, but whose cancel() leaves this
+    // one running: for work that outlives the request it serves.
+    CancelToken child() const {
+        CancelToken token;
+        token.m_parent = m_state;
+        return token;
+    }
 
 private:
     std::shared_ptr<std::atomic<int>> m_state;
+    std::shared_ptr<std::atomic<int>> m_parent;
 };
 
 // What a file system can do, so the window hides or explains an action from
@@ -116,6 +127,10 @@ public:
     virtual QString note() const = 0;
 };
 
+// A file that landed with `got` bytes of the `expected` sent: a writer
+// checks before putting it in place, so a short one never replaces a file.
+FsError arrivedShort(const QString &path, qint64 got, qint64 expected);
+
 // The hidden partial a transfer writes beside `name`, short enough for any
 // file system's 255-byte limit.
 inline QString partialName(const QString &name, const QString &id) {
@@ -187,6 +202,20 @@ inline QString parent(const QString &path) {
 }
 inline QString name(const QString &path) {
     return path == QLatin1String("/") ? path : path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
+}
+// Whether a name from a server can be one item in a folder: never empty,
+// "." or "..", and never with a slash or NUL that would reach another one.
+inline bool usable(const QString &name) {
+    return !name.isEmpty() && name != QLatin1String(".") && name != QLatin1String("..") && !name.contains(QLatin1Char('/'))
+        && !name.contains(QChar(0));
+}
+// Whether a path takes no "." or ".." step, which on a disk or server with
+// real folders would lead somewhere other than where it reads.
+inline bool confined(const QString &path) {
+    for (const QStringView part : QStringView(path).split(QLatin1Char('/')))
+        if (part == QLatin1String(".") || part == QLatin1String(".."))
+            return false;
+    return true;
 }
 inline QString join(const QString &folder, const QString &name) {
     return folder.endsWith(QLatin1Char('/')) ? folder + name : folder + QLatin1Char('/') + name;

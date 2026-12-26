@@ -125,6 +125,10 @@ Backend::Backend(Folders folders, Ssh ssh, QObject *parent)
     for (Pane *pane : {m_left, m_right})
         connect(pane, &Pane::locationChanged, this, showArrivals);
     connect(m_transfers.get(), &TransferEngine::folderChanged, this, &Backend::reloadFolder);
+    connect(m_transfers.get(), &TransferEngine::journalFailed, this, [this] {
+        emit notice(tr("Airlift can't save its transfer list, so unfinished transfers won't carry on after a restart."),
+                    true, {});
+    });
     // Where each pane was; at first, home beside Downloads.
     const QString downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     const auto saved = [&](const char *key, const QString &fallback) {

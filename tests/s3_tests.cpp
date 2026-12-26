@@ -143,11 +143,13 @@ class S3Tests : public QObject {
         TransferProgress progress;
         CancelToken token;
         const TransferPlan plan = job.plan;
-        const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified) {
+        const auto sink = [&](const QString &, const QString &partial, qint64 landed, qint64 size, qint64 modified,
+                                const QString &version) {
             job.plan.partial = partial;
             job.plan.checkpoint = landed;
             job.plan.size = size;
             job.plan.modified = modified;
+            job.plan.version = version;
             if (job.stopAt >= 0 && landed > job.stopAt)
                 job.suspend ? token.suspend() : token.cancel();
         };
@@ -501,6 +503,25 @@ private slots:
         // The first 8 MiB came in an earlier attempt and weren't hashed, so
         // the MD5 ETag can't be compared: checked by size, and it says so.
         QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
+
+        // Replaced meanwhile by an object of the same size and time, it
+        // starts again rather than splicing the new one onto the old.
+        const QJsonObject sameTime{{"metadata", QJsonObject{{"mtime", "1709979072.345000000"}}}};
+        fake.put("media", "big.bin", bytes, sameTime);
+        fake.fault({{"op", "GetObject"}, {"action", "drop-mid-body"}, {"after", 1}});
+        job.plan = {};
+        job.plan.id = "t4";
+        job.plan.sourcePath = "/media/big.bin";
+        job.plan.destPath = m_dir.filePath("again.bin");
+        out = send(*fs, local, job);
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QCOMPARE(job.plan.checkpoint, qint64(8) << 20);
+        const QByteArray newer = noise(20 << 20, 6);
+        fake.put("media", "big.bin", newer, sameTime);
+        out = send(*fs, local, job);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message));
+        QCOMPARE(out.resumedFrom, qint64(0));
+        QCOMPARE(sha256(readFile(m_dir.filePath("again.bin"))), sha256(newer));
     }
 
     // A file written in one piece has its MD5 as its ETag, on R2 and on

@@ -23,6 +23,7 @@ struct TransferPlan {
     // only safe while it is unchanged.
     qint64 size = -1;
     qint64 modified = 0;
+    QString version;
     QString partial;
     qint64 checkpoint = 0;
     ConflictChoice conflict = ConflictChoice::Ask;
@@ -60,8 +61,8 @@ struct TransferOutcome {
 // Told, on the worker's thread, once writing starts and each time more of
 // the file is known to have landed: where it is going (a Keep both answer
 // may have picked another name), the partial's name and how much is safe.
-using CheckpointSink =
-    std::function<void(const QString &target, const QString &partial, qint64 landed, qint64 size, qint64 modified)>;
+using CheckpointSink = std::function<void(const QString &target, const QString &partial, qint64 landed, qint64 size,
+                                           qint64 modified, const QString &version)>;
 
 // Sends one file from `source` to `dest` on the calling thread: decides on
 // a conflict or reports one, carries on from the plan's checkpoint when the
@@ -80,9 +81,14 @@ struct FoundFile {
 // Makes `destFolder` (keeping one already there) and every folder under
 // `sourceFolder` beneath it, handing over the files as it finds them, so
 // they start before the scan ends. Links to folders are left out, so a
-// loop can't go on for ever; `skipped` counts what was left out.
+// loop can't go on for ever, and so are names that would reach outside
+// the folder; `skipped` counts each.
+struct ScanSkips {
+    int special = 0;
+    int unusable = 0;
+};
 FsError runScan(FileSystem &source, FileSystem &dest, const QString &sourceFolder, const QString &destFolder,
-                const std::function<void(const QList<FoundFile> &)> &found, int &skipped, const CancelToken &token);
+                const std::function<void(const QList<FoundFile> &)> &found, ScanSkips &skipped, const CancelToken &token);
 
 // "notes (2).md" for the nth copy of "notes.md"; "archive (2).tar.gz".
 QString numberedName(const QString &name, int n);
