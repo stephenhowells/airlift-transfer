@@ -5,6 +5,7 @@
 #include <QElapsedTimer>
 #include <QMimeDatabase>
 #include <QMutex>
+#include <QRegularExpression>
 #include <QSet>
 #include <QThread>
 #include <QUrl>
@@ -735,16 +736,20 @@ FsError S3FileSystem::link(const QString &path, qint64 seconds, QString &url, co
 }
 
 // Reads a range at a time, each pinned to the object's ETag, so a file
-// replaced mid-download is noticed rather than spliced.
+// replaced mid-download is noticed rather than spliced. Given the
+// object's MD5, a read from the start hashes what arrives and fails at
+// the end if it differs.
 class S3ReadStream : public ReadStream {
 public:
-    S3ReadStream(S3FileSystem *fs, S3FileSystem::Where at, QString path, qint64 offset, qint64 size, QByteArray etag)
-        : m_fs(fs), m_at(std::move(at)), m_path(std::move(path)), m_next(offset), m_size(size), m_etag(std::move(etag)) {}
+    S3ReadStream(S3FileSystem *fs, S3FileSystem::Where at, QString path, qint64 offset, qint64 size, QByteArray etag,
+                 QByteArray md5)
+        : m_fs(fs), m_at(std::move(at)), m_path(std::move(path)), m_next(offset), m_size(size), m_etag(std::move(etag)),
+          m_md5(offset == 0 ? std::move(md5) : QByteArray()) {}
 
     qint64 read(char *buffer, qint64 size, FsError &error, const CancelToken &token) override {
         if (m_at_ >= m_buffer.size()) {
             if (m_next >= m_size)
-                return 0;
+                return finish(error);
             const qint64 last = std::min(m_size, m_next + ReadChunk) - 1;
             SigV4::Pairs headers{{"Range", "bytes=" + QByteArray::number(m_next) + '-' + QByteArray::number(last)}};
             if (!m_etag.isEmpty())
@@ -768,6 +773,8 @@ public:
                 return -1;
             }
             m_buffer = std::move(response.body);
+            if (!m_md5.isEmpty())
+                m_hash.addData(m_buffer);
             m_at_ = 0;
             m_next = last + 1;
         }
@@ -776,15 +783,58 @@ public:
         m_at_ += n;
         return n;
     }
+    bool checksummed() const override { return m_checksummed; }
 
 private:
+    qint64 finish(FsError &error) {
+        if (m_md5.isEmpty() || m_checksummed)
+            return 0;
+        const QByteArray got = m_hash.result();
+        if (got != m_md5) {
+            error = FsError(FsError::Integrity, S3FileSystem::tr("%1 arrived damaged: it doesn't match the checksum %2 keeps. Send it again.")
+                                                    .arg(FileEntry::visibleName(Paths::name(m_path)), m_fs->m_server.label()),
+                            QStringLiteral("MD5 %1, expected %2 (the object's ETag)")
+                                .arg(QString::fromLatin1(got.toHex()), QString::fromLatin1(m_md5.toHex())));
+            return -1;
+        }
+        m_checksummed = true;
+        return 0;
+    }
+
     S3FileSystem *m_fs;
     S3FileSystem::Where m_at;
     QString m_path;
     qint64 m_next, m_size;
     QByteArray m_etag, m_buffer;
     qint64 m_at_ = 0;
+    const QByteArray m_md5;
+    QCryptographicHash m_hash{QCryptographicHash::Md5};
+    bool m_checksummed = false;
 };
+
+// The object's MD5, where its ETag is documented to be one: on Amazon S3
+// and R2, for an object written in one piece (a multipart ETag ends in
+// "-n") and not encrypted with SSE-KMS or SSE-C. Other services make their
+// own ETags (MinIO's for encrypted objects aren't MD5s), so a mismatch
+// there could fail a good download; their downloads are checked by size.
+QByteArray S3FileSystem::md5Of(const QString &bucket, const HttpResponse &head) const {
+    const QString endpoint = m_server.endpointUrl();
+    const bool documented = m_server.protocol == Server::R2 || endpoint.isEmpty()
+                         || QUrl(endpoint).host().endsWith(QLatin1String(".amazonaws.com"));
+    // Directory buckets (S3 Express One Zone) don't keep MD5s.
+    if (!documented || bucket.endsWith(QLatin1String("--x-s3")))
+        return {};
+    if (head.headers.value("x-amz-server-side-encryption").startsWith("aws:kms")
+        || head.headers.contains("x-amz-server-side-encryption-customer-algorithm"))
+        return {};
+    QByteArray etag = head.headers.value("etag").trimmed();
+    if (etag.size() >= 2 && etag.startsWith('"') && etag.endsWith('"'))
+        etag = etag.mid(1, etag.size() - 2);
+    static const QRegularExpression md5(QStringLiteral("^[0-9a-fA-F]{32}$"));
+    if (!md5.match(QString::fromLatin1(etag)).hasMatch())
+        return {};
+    return QByteArray::fromHex(etag);
+}
 
 FsError S3FileSystem::openRead(const QString &path, qint64 offset, std::unique_ptr<ReadStream> &stream, const CancelToken &token) {
     if (const FsError error = ensureConnected(token); error.failed())
@@ -796,7 +846,7 @@ FsError S3FileSystem::openRead(const QString &path, qint64 offset, std::unique_p
     const qint64 size = head.headers.value("content-length").toLongLong();
     if (offset > size)
         return FsError(FsError::SourceChanged, tr("%1 is smaller than when it was started.").arg(FileEntry::visibleName(Paths::name(path))));
-    stream = std::make_unique<S3ReadStream>(this, at, path, offset, size, head.headers.value("etag"));
+    stream = std::make_unique<S3ReadStream>(this, at, path, offset, size, head.headers.value("etag"), md5Of(at.bucket, head));
     return {};
 }
 

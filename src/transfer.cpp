@@ -177,6 +177,7 @@ TransferOutcome attempt(FileSystem &source, FileSystem &dest, const TransferPlan
             clock.restart();
         }
     }
+    out.checksummed = reader->checksummed();
     reader.reset();
     if (expected >= 0 && sent != expected) {
         writer->abort(false);
@@ -265,7 +266,8 @@ TransferOutcome runTransfer(FileSystem &source, FileSystem &dest, const Transfer
     // Say so where the size was the only check, so a missing checksum
     // isn't mistaken for one that passed.
     if (out.result == TransferOutcome::Done
-        && (source.capabilities().has(Capabilities::SizeOnlyReads) || dest.capabilities().has(Capabilities::SizeOnlyWrites)))
+        && ((source.capabilities().has(Capabilities::SizeOnlyReads) && !out.checksummed)
+            || dest.capabilities().has(Capabilities::SizeOnlyWrites)))
         out.notes << Transfer::tr("Checked by size only, not by checksum.");
     return out;
 }

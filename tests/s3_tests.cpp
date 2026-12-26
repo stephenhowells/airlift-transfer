@@ -479,12 +479,12 @@ private slots:
     // A download whose connection drops mid-body carries on from what
     // landed, still pinned to the same object.
     void aDroppedDownloadCarriesOn() {
-        FakeS3 fake(config("aws"), script());
+        FakeS3 fake(config("r2"), script());
         QVERIFY(fake.running());
         const QByteArray bytes = noise(20 << 20, 5);
         fake.put("media", "big.bin", bytes);
         LocalFileSystem local;
-        auto fs = open(server(fake), Secret);
+        auto fs = open(server(fake, Server::R2), QString::fromLatin1(sha256(R2Token.toUtf8())));
         fake.fault({{"op", "GetObject"}, {"action", "drop-mid-body"}, {"after", 1}});
         Send job;
         job.plan.id = "t3";
@@ -498,6 +498,63 @@ private slots:
         QCOMPARE(out.result, TransferOutcome::Done);
         QCOMPARE(out.resumedFrom, qint64(8) << 20);
         QCOMPARE(sha256(readFile(m_dir.filePath("down.bin"))), sha256(bytes));
+        // The first 8 MiB came in an earlier attempt and weren't hashed, so
+        // the MD5 ETag can't be compared: checked by size, and it says so.
+        QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
+    }
+
+    // A file written in one piece to R2 or Amazon S3 has its MD5 as its
+    // ETag: a download from the start is compared with it, and a damaged
+    // one fails and leaves nothing behind. An SSE-KMS object's ETag isn't
+    // an MD5, and another service's ETags aren't documented: both are
+    // checked by size, and say so.
+    void aDownloadIsComparedWithAnMd5ETag() {
+        FakeS3 fake(config("r2"), script());
+        QVERIFY(fake.running());
+        const QByteArray bytes = noise(10 << 20, 9);
+        fake.put("media", "photo.raw", bytes);
+        fake.put("media", "locked.raw", bytes, {{"encryption", "aws:kms"}});
+        QTemporaryDir dir;
+        LocalFileSystem local;
+        auto r2 = open(server(fake, Server::R2), QString::fromLatin1(sha256(R2Token.toUtf8())));
+        Send job;
+        job.plan.id = "m1";
+        job.plan.sourcePath = "/media/photo.raw";
+        job.plan.destPath = dir.filePath("photo.raw");
+        TransferOutcome out = send(*r2, local, job);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message));
+        QVERIFY2(out.notes.isEmpty(), qPrintable(out.notes.join(" ")));
+        QCOMPARE(sha256(readFile(dir.filePath("photo.raw"))), sha256(bytes));
+
+        // One bit flipped in the second of two ranges.
+        fake.fault({{"op", "GetObject"}, {"action", "corrupt"}, {"after", 1}});
+        job.plan.id = "m2";
+        job.plan.destPath = dir.filePath("damaged.raw");
+        out = send(*r2, local, job);
+        QCOMPARE(out.result, TransferOutcome::Failed);
+        QCOMPARE(out.error.kind, FsError::Integrity);
+        QVERIFY(!out.error.retryable);
+        QVERIFY2(out.error.message.startsWith("photo.raw arrived damaged"), qPrintable(out.error.message));
+        QVERIFY2(out.error.detail.contains(QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Md5).toHex())),
+                 qPrintable(out.error.detail));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden), QStringList{"photo.raw"});
+
+        job.plan.id = "m3";
+        job.plan.sourcePath = "/media/locked.raw";
+        job.plan.destPath = dir.filePath("locked.raw");
+        out = send(*r2, local, job);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message));
+        QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
+
+        FakeS3 other(config("aws"), script());
+        other.put("media", "photo.raw", bytes);
+        auto elsewhere = open(server(other), Secret);
+        job.plan.id = "m4";
+        job.plan.sourcePath = "/media/photo.raw";
+        job.plan.destPath = dir.filePath("elsewhere.raw");
+        out = send(*elsewhere, local, job);
+        QVERIFY2(out.result == TransferOutcome::Done, qPrintable(out.error.message));
+        QVERIFY2(out.notes.join(" ").contains("Checked by size only"), qPrintable(out.notes.join(" ")));
     }
 
     // A busy or failing server is tried again by the queue until it answers.

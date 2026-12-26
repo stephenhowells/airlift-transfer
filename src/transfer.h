@@ -46,6 +46,8 @@ struct TransferOutcome {
     // What the batch's message should add about how it went, one
     // sentence or two each, so a batch can say each only once.
     QStringList notes;
+    // The bytes read matched the source's own checksum.
+    bool checksummed = false;
     // What to carry on from next time, when it stopped or failed partway.
     QString partial;
     qint64 checkpoint = 0;

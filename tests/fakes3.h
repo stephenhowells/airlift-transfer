@@ -41,8 +41,12 @@ public:
         return QJsonDocument::fromJson(http.perform(request, CancelToken()).body);
     }
     void fault(const QJsonObject &fault) { control("POST", "faults", QJsonDocument(fault)); }
-    void put(const QString &bucket, const QString &key, const QByteArray &data) {
-        control("POST", "objects", QJsonDocument(QJsonObject{{"bucket", bucket}, {"key", key}, {"data", QString::fromLatin1(data.toBase64())}}));
+    // `extra` adds seed options, such as {"encryption": "aws:kms"}.
+    void put(const QString &bucket, const QString &key, const QByteArray &data, QJsonObject extra = {}) {
+        extra.insert("bucket", bucket);
+        extra.insert("key", key);
+        extra.insert("data", QString::fromLatin1(data.toBase64()));
+        control("POST", "objects", QJsonDocument(extra));
     }
     QJsonObject state() { return control("GET", "state").object(); }
     // {key: object} for one bucket.

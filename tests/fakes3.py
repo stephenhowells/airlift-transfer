@@ -40,7 +40,7 @@ OPS = {"ListBuckets", "HeadBucket", "ListObjectsV2", "ListMultipartUploads", "He
        "GetObject", "PutObject", "CopyObject", "CreateMultipartUpload", "UploadPart",
        "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "AbortMultipartUpload",
        "DeleteObject", "DeleteObjects", "*"}
-ACTIONS = {"status", "error-in-200", "slow", "drop", "drop-mid-body"}
+ACTIONS = {"status", "error-in-200", "slow", "drop", "drop-mid-body", "corrupt"}
 MALFORMED = ("The XML you provided was not well-formed or did not validate "
              "against our published schema.")
 
@@ -255,11 +255,13 @@ def authenticate(fake, method, raw_path, raw_query, headers, body, bucket, now, 
 # --- Storage -----------------------------------------------------------------
 
 class Obj:
-    __slots__ = ("data", "etag", "ctype", "meta", "mtime", "sha")
+    __slots__ = ("data", "etag", "ctype", "meta", "mtime", "sha", "sse")
 
     def __init__(self, data, etag, ctype, meta, mtime):
         self.data, self.etag, self.ctype, self.meta, self.mtime = data, etag, ctype, meta, mtime
         self.sha = None
+        # Server-side encryption as x-amz-server-side-encryption says it.
+        self.sse = None
 
 
 def md5_etag(data):
@@ -517,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise S3Error(404, "NoSuchBucket", "The specified bucket does not exist",
                               {"BucketName": self.bucket})
         self.check_digests(op)
-        self.cut = False
+        self.cut = self.corrupt = False
         fault = fake.take_fault(op, self.key)
         if fault:
             time.sleep(fault["delay"])
@@ -534,6 +536,7 @@ class Handler(BaseHTTPRequestHandler):
             if action == "drop" or (action == "drop-mid-body" and op != "GetObject"):
                 return self.drop()
             self.cut = action == "drop-mid-body"
+            self.corrupt = action == "corrupt"
         getattr(self, "op_" + op)()
 
     def check_digests(self, op):
@@ -685,6 +688,8 @@ class Handler(BaseHTTPRequestHandler):
         headers = [("ETag", obj.etag), ("Last-Modified", email.utils.formatdate(obj.mtime, usegmt=True)),
                    ("Accept-Ranges", "bytes")]
         headers += [("x-amz-meta-" + k, v) for k, v in obj.meta.items()]
+        if obj.sse:
+            headers.append(("x-amz-server-side-encryption", obj.sse))
         start, end, status = 0, size - 1, 200
         m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", self.headers.get("Range", ""))
         if m and (m.group(1) or m.group(2)):
@@ -699,7 +704,11 @@ class Handler(BaseHTTPRequestHandler):
                               [("Content-Range", f"bytes */{size}")])
             status = 206
             headers.append(("Content-Range", f"bytes {start}-{end}/{size}"))
-        self.reply(status, memoryview(obj.data)[start:end + 1], headers, obj.ctype, cut=self.cut)
+        body = memoryview(obj.data)[start:end + 1]
+        if self.corrupt and len(body):
+            # One flipped bit, as a faulty disk or proxy might leave it.
+            body = bytes([body[0] ^ 1]) + bytes(body[1:])
+        self.reply(status, body, headers, obj.ctype, cut=self.cut)
 
     op_HeadObject = op_GetObject
 
@@ -915,6 +924,11 @@ class Handler(BaseHTTPRequestHandler):
                 meta = {k.lower(): text_to_wire(str(v)) for k, v in (data.get("metadata") or {}).items()}
                 obj = Obj(body, md5_etag(body), text_to_wire(data.get("contentType") or "binary/octet-stream"),
                           meta, mtime)
+                # SSE-KMS gives a single PUT an ETag that isn't its MD5.
+                if data.get("encryption"):
+                    obj.sse = data["encryption"]
+                    if obj.sse.startswith("aws:kms"):
+                        obj.etag = '"%s"' % hashlib.md5(b"kms" + body).hexdigest()
                 with fake.lock:
                     fake.objects[bucket][key] = obj
                 return self.json_reply(200, {"etag": obj.etag, "size": len(body)})

@@ -88,6 +88,8 @@ private:
     // Sends it; a wrong-region answer is followed once.
     HttpResponse send(HttpClient &client, const Call &call, const CancelToken &token);
     FsError failure(const HttpResponse &response, Op op, const QString &path) const;
+    // The object's MD5 from its HEAD, or empty when its ETag isn't one.
+    QByteArray md5Of(const QString &bucket, const HttpResponse &head) const;
     FsError ensureConnected(const CancelToken &token);
     QString regionOf(const QString &bucket) const;
     // Every key under a prefix, for deleting, renaming and counting.

@@ -3,6 +3,7 @@
   "%1 %2 If the fingerprint matches the one its administrator gave you, trust it.": "%1 %2 If the fingerprint matches the one its administrator gave you, trust it.",
   "%1 accepts this key. Type its passphrase to unlock it.": "%1 accepts this key. Type its passphrase to unlock it.",
   "%1 answered in a way Airlift didn't expect.": "%1 answered in a way Airlift didn't expect.",
+  "%1 arrived damaged: it doesn't match the checksum %2 keeps. Send it again.": "%1 arrived damaged: it doesn't match the checksum %2 keeps. Send it again.",
   "%1 arrived with %2 bytes instead of %3. Send it again.": "%1 arrived with %2 bytes instead of %3. Send it again.",
   "%1 B": "%1 B",
   "%1 can't be put back, because something new has its name.": "%1 can't be put back, because something new has its name.",

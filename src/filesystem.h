@@ -45,8 +45,9 @@ struct Capabilities {
         CheapFolderRename = 1 << 11,
         AtomicWrite = 1 << 12,
         // No checksum to compare, so a file read from here (SFTP against
-        // OpenSSH, FTP, S3) or written here (SFTP, FTP; S3 checks each
-        // part's SHA-256) is checked by its size alone.
+        // OpenSSH, FTP, S3 unless its read stream was `checksummed`) or
+        // written here (SFTP, FTP; S3 checks each part's SHA-256) is
+        // checked by its size alone.
         SizeOnlyReads = 1 << 13,
         SizeOnlyWrites = 1 << 14,
     };
@@ -68,6 +69,9 @@ public:
     virtual ~ReadStream() = default;
     // Up to `size` bytes into `buffer`; 0 at the end, -1 with `error` set.
     virtual qint64 read(char *buffer, qint64 size, FsError &error, const CancelToken &token) = 0;
+    // Once read to the end: whether the bytes matched a checksum the
+    // server keeps (a mismatch fails the last read instead).
+    virtual bool checksummed() const { return false; }
 };
 
 // How a file is written: into a hidden partial file beside `path`, renamed
