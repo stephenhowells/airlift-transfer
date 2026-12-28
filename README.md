@@ -52,13 +52,12 @@ It runs on any Arch desktop, and is tuned for [Omarchy](https://omarchy.org): th
 
 Airlift runs on Arch, or anything built on it.
 
-<!-- Fill in the fingerprint from bin/signing-key's output before the first release. -->
 
-**From Airlift's pacman repository** (recommended). Add it once, and `pacman -Syu` keeps Airlift up to date with the rest of your system. Every package and the repository itself are signed with Airlift's release key, whose fingerprint is `FINGERPRINT`.
+**From Airlift's pacman repository** (recommended). Add it once, and `pacman -Syu` keeps Airlift up to date with the rest of your system. Every package and the repository itself are signed with Airlift's release key, whose fingerprint is `585C4104FD31FB83730EA78327FF7C726752F693`.
 
 ```bash
 curl -sL https://github.com/stephenhowells/airlift-transfer/releases/download/repo/airlift-transfer.asc | sudo pacman-key --add -
-sudo pacman-key --lsign-key FINGERPRINT
+sudo pacman-key --lsign-key 585C4104FD31FB83730EA78327FF7C726752F693
 printf '\n[airlift-transfer]\nServer = https://github.com/stephenhowells/airlift-transfer/releases/download/repo\n' | sudo tee -a /etc/pacman.conf
 sudo pacman -Syu airlift-transfer
 ```
