@@ -158,5 +158,7 @@ Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_
 - An FTP `MDTM` and a `LIST` line can give the same file different times (a `LIST` line has no seconds). Checks just before writing compare the ETag or the exact modified time read the same way, and only `compareTrees` allows slack.
 - libssh 0.12 looks for the default keys (`id_ed25519`, …) in the home folder's `.ssh` whatever `SSH_OPTIONS_SSH_DIR` says, where 0.11 looked in that folder; `SftpFileSystem` adds the folder's own keys by name. Identities are format strings, so a `%` in the path is doubled.
 - OpenSSL 4 returns `const X509_NAME *` where 3 didn't; code that reads a certificate must take the const one.
+- makepkg rewrites `__FILE__` to /usr/src/debug, so a `QFINDTESTDATA` path relative to the test's own file isn't found in a package build. Give it paths from the project root, such as `tests/fakes3.py`, which Qt's `QT_TESTCASE_SOURCEDIR` resolves.
+- The release workflow builds the tag from its own checkout (`packaging/release.sh` points the PKGBUILD's source at a local clone), because makepkg can't sign in to clone a private repository. A tag must contain the fix it releases; moving a tag means rerunning the release.
 - A menu row's `hint` is its key, shown faint at the trailing end; a row with a check (`toggle`) shows no hint. Every new menu item with a key gets one.
 - `QGuiApplication` needs a display before `--help` can be read, so a check of the options outside a desktop sets `QT_QPA_PLATFORM=offscreen`.

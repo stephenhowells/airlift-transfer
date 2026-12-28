@@ -72,7 +72,7 @@ QByteArray authorizationOf(const SigV4::Request &request) {
 class S3Tests : public QObject {
     Q_OBJECT
 
-    QString script() const { return QFINDTESTDATA("fakes3.py"); }
+    QString script() const { return QFINDTESTDATA("tests/fakes3.py"); }
 
     // Two keys: one for the whole account, one that may only open "media"
     // (an R2 token scoped to a bucket, an IAM key without ListAllMyBuckets).

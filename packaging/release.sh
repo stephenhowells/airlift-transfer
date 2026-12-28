@@ -26,6 +26,12 @@ id builder >/dev/null 2>&1 || useradd -m builder
 echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
 build=$(mktemp -d)
 cp "$here/aur/PKGBUILD" "$build/"
+# The AUR's PKGBUILD clones the tag from GitHub, which needs a sign-in while
+# the repository is private; build the same tag from this checkout instead.
+git -c safe.directory='*' clone --quiet --bare "$here/.." "$build/source.git"
+git -C "$build/source.git" rev-parse --verify --quiet "refs/tags/$tag" >/dev/null ||
+    { echo "This checkout has no tag $tag." >&2; exit 1; }
+sed -i "s|^source=.*|source=(\"$repo::git+file://$build/source.git#tag=$tag\")|" "$build/PKGBUILD"
 chown -R builder "$build"
 (cd "$build" && sudo -u builder env LANG=en_US.UTF-8 PKGDEST="$build/out" makepkg -s --noconfirm)
 

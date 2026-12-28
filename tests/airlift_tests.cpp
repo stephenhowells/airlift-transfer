@@ -2192,7 +2192,7 @@ private slots:
                      {"credentials", QJsonArray{QJsonObject{{"accessKey", key}, {"secretKey", secret}, {"buckets", QJsonArray{"media"}},
                                                             {"listBuckets", false}}}},
                      {"buckets", QJsonObject{{"media", QJsonObject{}}}}},
-                    QFINDTESTDATA("fakes3.py"));
+                    QFINDTESTDATA("tests/fakes3.py"));
         QVERIFY(fake.running());
         fake.put("media", "photos/a.jpg", "a");
         fake.put("media", "photos/b.jpg", "b");
@@ -2295,7 +2295,7 @@ private slots:
         write(site.filePath("root/home/ana/www/app.css"), "body {}\n");
         const QJsonObject users{{"user", "ana"}, {"password", "s3cret"}};
         FakeFtp fake({{"root", site.filePath("root")}, {"home", "/home/ana"}, {"users", QJsonArray{users}}, {"tls", "explicit"}},
-                     QFINDTESTDATA("fakeftp.py"));
+                     QFINDTESTDATA("tests/fakeftp.py"));
         QVERIFY(fake.running());
 
         QTemporaryDir dir;
@@ -2352,7 +2352,7 @@ private slots:
 
         // Plain FTP, when chosen: the form warns, and the pane says so.
         FakeFtp plain({{"root", site.filePath("root")}, {"home", "/home/ana"}, {"users", QJsonArray{users}}, {"tls", "none"}},
-                      QFINDTESTDATA("fakeftp.py"));
+                      QFINDTESTDATA("tests/fakeftp.py"));
         QTRY_VERIFY(!signIn->property("visible").toBool());
         QTest::keyClick(window, Qt::Key_N);
         QTRY_VERIFY(form->property("visible").toBool());
@@ -3773,7 +3773,7 @@ private slots:
         // en.json is what translators work from: every text the sources
         // translate is in it, as itself or, when counted, as its English
         // plural forms, and nothing else is.
-        const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
+        const QString sources = QFileInfo(QFINDTESTDATA("src/Main.qml")).absolutePath();
         QStringList problems;
         const QMap<QString, bool> used = translatables(sources, &problems);
         const QJsonObject english = readCatalog(sources + "/i18n/en.json");
@@ -3794,7 +3794,7 @@ private slots:
     }
 
     void catalogsMatchTheEnglishOne() {
-        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
+        const QString folder = QFileInfo(QFINDTESTDATA("src/i18n/en.json")).absolutePath();
         const QJsonObject english = readCatalog(folder + "/en.json");
         QStringList problems;
         for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {

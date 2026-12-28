@@ -498,7 +498,7 @@ private slots:
         Server target = server(sshd);
         QProcess proxy;
         if (qEnvironmentVariableIsSet("AIRLIFT_BENCH_DELAY_MS")) {
-            proxy.start("python3", {"-I", QFINDTESTDATA("delay_proxy.py"), QString::number(sshd.port()),
+            proxy.start("python3", {"-I", QFINDTESTDATA("tests/delay_proxy.py"), QString::number(sshd.port()),
                                     qEnvironmentVariable("AIRLIFT_BENCH_DELAY_MS")});
             QVERIFY(proxy.waitForReadyRead(5000));
             target.port = proxy.readLine().trimmed().toInt();

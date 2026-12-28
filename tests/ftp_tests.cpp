@@ -61,7 +61,7 @@ TransferPlan plan(const QString &id, const QString &source, const QString &dest)
 }
 
 QByteArray readListing(const QString &name) {
-    QFile file(QFINDTESTDATA("listings/" + name));
+    QFile file(QFINDTESTDATA("tests/listings/" + name));
     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
 }
 
@@ -147,7 +147,7 @@ class FtpTests : public QObject {
         }
     };
 
-    QString script() const { return QFINDTESTDATA("fakeftp.py"); }
+    QString script() const { return QFINDTESTDATA("tests/fakeftp.py"); }
 
     // A root with ana's home in it: a file, a hidden one, a folder, links to
     // each, and a larger file.

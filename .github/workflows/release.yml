@@ -33,9 +33,12 @@ jobs:
       - name: Install git and the GitHub CLI
         run: pacman -Syu --noconfirm --needed git github-cli
 
-      # The workflow's own commit: the tag's, when a tag starts it. The
-      # PKGBUILD fetches the tagged source either way.
+      # The workflow's own commit (the tag's, when a tag starts it) with every
+      # tag: release.sh builds the tag from this checkout, since the
+      # repository may be private.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Build and sign
         env:
