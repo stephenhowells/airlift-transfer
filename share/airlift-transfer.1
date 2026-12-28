@@ -1,0 +1,122 @@
+.TH AIRLIFT-TRANSFER 1 "2026-12-28" "Airlift" "User Commands"
+.SH NAME
+airlift-transfer \- move files between your computer and your servers
+.SH SYNOPSIS
+.B airlift-transfer
+[\fIplace\fR]
+.SH DESCRIPTION
+Airlift is a quiet, keyboard-first file transfer app with two panes. Each
+pane shows a folder on this computer, an SFTP or FTP server, or an S3 or
+Cloudflare R2 bucket, and files go from one pane to the other. Transfers
+carry on after a dropped connection or a restart, and a half-written file
+never replaces a good one.
+.PP
+One Airlift runs at a time. Starting it again brings the open window forward
+and opens what was asked for.
+.SH OPTIONS
+.TP
+.I place
+A folder, or an \fBsftp://\fR, \fBftp://\fR or \fBftps://\fR address, to open
+in the focused pane. An address opens the saved server it matches, or one for
+this session. \fBftp://\fR requires TLS (explicit FTPS) and \fBftps://\fR uses
+implicit TLS. A password in an address is ignored.
+.TP
+.BR \-h ", " \-\-help
+Show the options and leave.
+.TP
+.BR \-v ", " \-\-version
+Show the version and leave.
+.SH KEYS
+Press \fB?\fR in the window for all of them. Letters do nothing while a
+text field has the keyboard.
+.TP 14
+.B J  K
+Move down or up; \fBShift+J\fR and \fBShift+K\fR extend the selection.
+.TP
+.B X
+Select or unselect one; \fBCtrl+A\fR selects all, or none.
+.TP
+.B L  H
+Open the folder, or go to its parent.
+.TP
+.B Enter
+Open the folder, or the file in its app.
+.TP
+.B Tab
+The other pane.
+.TP
+.B G G
+Go to a place, server or recent folder; \fBCtrl+L\fR takes a path.
+.TP
+.B /
+Filter this folder; \fB.\fR shows or hides hidden files.
+.TP
+.B T
+Send the selection to the other pane.
+.TP
+.B S
+Sync with the other pane: every change is listed before anything moves.
+\fBS\fR again turns the direction round.
+.TP
+.B P
+Transfers: \fBSpace\fR pauses, \fBX\fR cancels, \fBR\fR retries.
+.TP
+.B Space
+Preview a picture or text; \fBJ\fR and \fBK\fR move on.
+.TP
+.B E
+Edit a server's file in your editor, sending each save back.
+.TP
+.B I
+Info, then \fBP\fR for permissions.
+.TP
+.B F2
+Rename; with several selected, rename them all.
+.TP
+.B N
+New server; \fBShift+N\fR makes a new folder.
+.TP
+.B Del
+Move to the trash, or delete on a server, after asking.
+.TP
+.B Z
+Undo a rename or a move to the trash.
+.TP
+.B C
+Copy the link: a bucket's public or presigned address, an \fBsftp://\fR or
+\fBftp://\fR address, or a \fBfile://\fR one; \fBShift+C\fR copies the path.
+.TP
+.B 1  2  3
+One pane, two, or two with the sidebar.
+.TP
+.B D
+Switch light and dark.
+.TP
+.B O
+The menu.
+.TP
+.B Q
+Quit. Airlift asks first while files are moving.
+.SH FILES
+.TP
+.I ~/.config/airlift-transfer/config.json
+Places, servers and settings, readable only by you. Passwords, passphrases,
+secret keys and session tokens are never written here: they go to the
+desktop's keyring (the Secret Service), or stay in memory for the session
+when none is running.
+.TP
+.I ~/.local/state/airlift-transfer/
+Each pane's last folder, recent folders, and \fIjournal.sqlite3\fR, the
+transfers not yet finished, so they carry on after a restart.
+.TP
+.I ~/.cache/airlift-transfer/edit/
+Copies of server files opened with \fBE\fR. A copy whose every save reached
+the server is removed at quit.
+.TP
+.I ~/.ssh/config\fR, \fI~/.ssh/known_hosts
+Read for SSH hosts, keys and jump hosts, as \fBssh\fR(1) reads them. A host
+key you trust is added to \fIknown_hosts\fR.
+.SH SEE ALSO
+.BR ssh (1),
+.BR ssh_config (5),
+https://github.com/stephenhowells/airlift-transfer

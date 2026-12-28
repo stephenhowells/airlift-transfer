@@ -1,5 +1,6 @@
 // Airlift, a file transfer app for Omarchy.
 
+#include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -37,10 +38,20 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName("airlift-transfer");
     app.setWindowIcon(QIcon::fromTheme("airlift-transfer", QIcon(":/airlift-transfer.svg")));
 
+    // Read before the translator is installed, so --help is in English
+    // like every option name; it leaves before any window or thread starts.
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QObject::tr("Airlift moves files between your computer and your servers."));
+    parser.addHelpOption();
+    parser.addVersionOption();
+    parser.addPositionalArgument(
+        "place", QObject::tr("A folder, or an sftp://, ftp:// or ftps:// address, to open in the focused pane."), "[place]");
+    parser.process(app);
+
     const bool looking = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT");
     // One Airlift at a time: a second launch hands over what it was given.
     SingleInstance instance;
-    const QStringList arguments = app.arguments().mid(1);
+    const QStringList arguments = parser.positionalArguments();
     if (!looking && instance.handOver(arguments, QDir::currentPath()))
         return 0;
     if (!looking)

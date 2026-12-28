@@ -17,9 +17,12 @@ python3 tests/fakes3.py --self-test           # the fake's own check against AWS
 python3 -I tests/fakeftp.py --self-test       # the FTP fake's own check, with Python's ftplib
 bin/look                  # the phase screenshots into design/screenshots/ (see Looking)
 cmake --install build --prefix ~/.local    # into the launcher, before it is packaged
+cd packaging && makepkg -si                # the package, from the last commit
+bin/update                                 # pull, build the package and install it
+build/airlift_live_tests                   # against real servers; see the file's header for its variables
 ```
 
-Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
+Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch. To run CI's steps before pushing, run `.github/workflows/test.yml`'s steps in an `archlinux:latest` container as an ordinary user: Arch moves libssh, OpenSSL and Qt ahead of Debian, and has broken the build or the tests where Debian didn't.
 
 ## Layout
 
@@ -33,6 +36,8 @@ Debian's Qt 6.8 builds it as well as Arch's; CI and packages use Arch.
 - FTP and FTPS: `ftplisting.cpp` reads MLSD and Unix/DOS LIST lines (tested on real vsftpd, ProFTPD and Pure-FTPd captures in `tests/listings/`, whose README has the script that made them), `ftpfilesystem.cpp` is the file system and its streams, one curl easy handle per request on one multi handle. `tests/ftp_tests.cpp` runs it against `tests/fakeftp.py` (started by `FakeFtp` in `tests/fakeftp.h`), a scripted FTP/FTPS server that logs every command with whether it arrived encrypted and misbehaves through `/__fake/faults`.
 - Everyday tools: `batchrename.cpp` works out a batch rename's names and the order of its steps, `preview.cpp` reads what Space shows (and serves the picture as `image://preview/…`), `editsessions.cpp` keeps each file opened with E, downloads a large one (10 MB and up) and sends every save back through `TransferEngine::send` (unjournaled, ahead of queued copies, no batch message, not in `active`, a callback once the job leaves the list).
 - Sync: `sync.cpp` walks a tree (`walkTree`), compares two (`compareTrees`) and readies the destination (`prepareDestination`: folders made, extras deleted only when both walks were whole); `syncsession.cpp` is the model `SyncDialog.qml` shows, walking each side on its pane's connection and handing the files to `TransferEngine::addCopies`. Every suite has an `aSyncTo…LeavesNothingToDo` test built on `tests/synchelpers.h` (`syncRound`).
+- Release (as Paper's): `.github/workflows/test.yml` runs `bin/test` on Arch today and on the Arch Linux Archive's snapshot from the last release; `release.yml` builds, signs and publishes a tag through `packaging/release.sh`. `packaging/PKGBUILD` builds the checkout's last commit (for `bin/update`), `packaging/aur/PKGBUILD` a tagged release. `bin/signing-key` makes the release key once; keys, tags and publishing are Stephen's. `share/airlift-transfer.1` is the manual, written from the shortcut sheet.
+- `tests/live_tests.cpp` (`airlift_live_tests`, not run by ctest) runs one sync, rename and download round trip against each real server named in the environment, inside an `airlift-live-…` folder it deletes afterwards.
 - `tests/delay_proxy.py` adds a round trip for the throughput benchmark (`AIRLIFT_BENCH=1 AIRLIFT_BENCH_DELAY_MS=20 build/airlift_sftp_tests sendsAsFastAsOpenSsh`).
 
 ## Conventions
@@ -151,3 +156,7 @@ Keep `main.cpp`'s `OMARCHY_LOOK_SCREENSHOT`, `OMARCHY_LOOK_SIZE`, `OMARCHY_LOOK_
 - A test that sets a file's time writes and flushes it first (`writeAt` in `tests/synchelpers.h`): a write still buffered when `setFileTime` runs moves the time to now.
 - A new model's first row is made current with `Qt.callLater` after `modelReset`, since the list's `count` lags the reset. A real key press queues behind that call; a window test calls `QCoreApplication::processEvents()` before pressing one.
 - An FTP `MDTM` and a `LIST` line can give the same file different times (a `LIST` line has no seconds). Checks just before writing compare the ETag or the exact modified time read the same way, and only `compareTrees` allows slack.
+- libssh 0.12 looks for the default keys (`id_ed25519`, …) in the home folder's `.ssh` whatever `SSH_OPTIONS_SSH_DIR` says, where 0.11 looked in that folder; `SftpFileSystem` adds the folder's own keys by name. Identities are format strings, so a `%` in the path is doubled.
+- OpenSSL 4 returns `const X509_NAME *` where 3 didn't; code that reads a certificate must take the const one.
+- A menu row's `hint` is its key, shown faint at the trailing end; a row with a check (`toggle`) shows no hint. Every new menu item with a key gets one.
+- `QGuiApplication` needs a display before `--help` can be read, so a check of the options outside a desktop sets `QT_QPA_PLATFORM=offscreen`.

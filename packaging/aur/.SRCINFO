@@ -1,0 +1,30 @@
+pkgbase = airlift-transfer
+	pkgdesc = A calm, keyboard-first file transfer app for SFTP, FTP, S3 and R2 on Wayland, tuned for Omarchy
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/stephenhowells/airlift-transfer
+	arch = x86_64
+	license = MIT
+	license = OFL-1.1
+	checkdepends = dbus
+	checkdepends = openssh
+	checkdepends = python
+	checkdepends = noto-fonts
+	checkdepends = ttf-liberation
+	makedepends = cmake
+	makedepends = git
+	depends = qt6-base
+	depends = qt6-declarative
+	depends = qt6-svg
+	depends = qt6-wayland
+	depends = libssh
+	depends = libsecret
+	depends = sqlite
+	depends = curl
+	depends = openssl
+	depends = hicolor-icon-theme
+	optdepends = gnome-keyring: keep passwords and keys in a keyring rather than for the session only
+	source = airlift-transfer::git+https://github.com/stephenhowells/airlift-transfer.git#tag=v0.1.0
+	sha256sums = SKIP
+
+pkgname = airlift-transfer

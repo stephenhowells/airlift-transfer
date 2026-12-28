@@ -52,6 +52,9 @@ Rectangle {
             elide: Text.ElideRight
             textFormat: Text.PlainText
             color: toast.error ? theme.legible(theme.colors.red, toast.color) : theme.foreground
+            // Said when it appears, as a notice is.
+            Accessible.role: Accessible.AlertMessage
+            Accessible.name: text
         }
         Label {
             id: actionLabel
@@ -61,16 +64,18 @@ Rectangle {
             text: toast.actionText
             font.weight: Font.DemiBold
             color: theme.legible(theme.accent, toast.color)
-            HoverHandler { cursorShape: Qt.PointingHandCursor }
-            TapHandler {
-                onTapped: {
-                    const action = toast.action
-                    toast.shown = false
-                    toast.dropAction()
-                    if (action)
-                        action()
-                }
+            function act() {
+                const action = toast.action
+                toast.shown = false
+                toast.dropAction()
+                if (action)
+                    action()
             }
+            Accessible.role: Accessible.Button
+            Accessible.name: toast.actionText
+            Accessible.onPressAction: actionLabel.act()
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
+            TapHandler { onTapped: actionLabel.act() }
         }
     }
 

@@ -452,11 +452,22 @@ FsError FtpFileSystem::trustCertificate(const CancelToken &token) {
     QByteArray der(i2d_X509(cert, nullptr), Qt::Uninitialized);
     out = reinterpret_cast<unsigned char *>(der.data());
     i2d_X509(cert, &out);
-    const auto nameOf = [](X509_NAME *name) {
-        char buffer[256] = {};
-        if (X509_NAME_get_text_by_NID(name, NID_commonName, buffer, sizeof buffer) < 0)
-            X509_NAME_get_text_by_NID(name, NID_organizationName, buffer, sizeof buffer);
-        return QString::fromUtf8(buffer);
+    // The common name, or the organisation's. Read entry by entry: OpenSSL 4
+    // deprecates X509_NAME_get_text_by_NID, and hands out the names const.
+    const auto nameOf = [](const X509_NAME *name) {
+        for (const int nid : {NID_commonName, NID_organizationName}) {
+            const int at = X509_NAME_get_index_by_NID(name, nid, -1);
+            if (at < 0)
+                continue;
+            unsigned char *utf8 = nullptr;
+            const int length = ASN1_STRING_to_UTF8(&utf8, X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, at)));
+            if (length < 0)
+                continue;
+            const QString text = QString::fromUtf8(reinterpret_cast<const char *>(utf8), length);
+            OPENSSL_free(utf8);
+            return text;
+        }
+        return QString();
     };
     const QString subject = nameOf(X509_get_subject_name(cert));
     const bool selfSigned = X509_NAME_cmp(X509_get_subject_name(cert), X509_get_issuer_name(cert)) == 0;

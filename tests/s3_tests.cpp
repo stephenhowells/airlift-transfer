@@ -54,7 +54,7 @@ QByteArray readFile(const QString &path) {
 
 void writeFile(const QString &path, const QByteArray &bytes) {
     QFile file(path);
-    file.open(QIODevice::WriteOnly);
+    QVERIFY2(file.open(QIODevice::WriteOnly), qPrintable(path));
     file.write(bytes);
 }
 

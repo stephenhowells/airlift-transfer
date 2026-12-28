@@ -1,0 +1,56 @@
+# Builds Airlift as an Arch package from this checkout's committed code:
+#   cd packaging && makepkg -si
+# Uncommitted changes are left out, so a package always matches a commit.
+
+pkgname=airlift-transfer
+# The version comes from CMakeLists.txt. A commit tagged v<version> builds as
+# that version; any other commit adds its count and hash, so each build is
+# distinct. Worked out here rather than in pkgver(), which makepkg would
+# write back into this file and leave the checkout changed.
+_repo=${startdir%/*}
+_version=$(sed -n 's/^project(airlift VERSION \([0-9.]*\).*/\1/p' "$_repo/CMakeLists.txt")
+if [[ $(git -C "$_repo" rev-parse -q --verify "refs/tags/v$_version^{commit}") == $(git -C "$_repo" rev-parse HEAD) ]]; then
+  pkgver=$_version
+else
+  pkgver=$_version.r$(git -C "$_repo" rev-list --count HEAD).g$(git -C "$_repo" rev-parse --short=7 HEAD)
+fi
+pkgrel=1
+pkgdesc='A calm, keyboard-first file transfer app for SFTP, FTP, S3 and R2'
+arch=('x86_64')
+license=('MIT' 'OFL-1.1')
+depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'libssh' 'libsecret' 'sqlite' 'curl' 'openssl'
+         'hicolor-icon-theme')
+optdepends=('gnome-keyring: keep passwords and keys in a keyring rather than for the session only')
+makedepends=('cmake' 'git')
+# The tests run a real sshd on a loopback port and the Python fakes for S3
+# and FTP, and the window tests draw Arabic and fallback text.
+checkdepends=('dbus' 'openssh' 'python' 'noto-fonts' 'ttf-liberation')
+source=("airlift-transfer::git+file://$_repo")
+sha256sums=('SKIP')
+
+build() {
+  cmake -S airlift-transfer -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build
+}
+
+check() {
+  # A session bus of the tests' own, with nothing to start: on a desktop the
+  # usual one would wake its portals and keyring for the tests.
+  cat > bus.conf <<'BUS'
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+BUS
+  dbus-run-session --config-file=bus.conf -- ctest --test-dir build --output-on-failure
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}

@@ -78,6 +78,9 @@ Rectangle {
 
             width: ListView.view.width
             height: Math.round(label.implicitHeight + bar.ui * 0.95)
+            Accessible.role: Accessible.ListItem
+            Accessible.name: row.server && row.modelData.connected === true ? qsTr("%1, connected").arg(row.modelData.name) : row.modelData.name
+            Accessible.selected: row.current
 
             Rectangle {
                 anchors.fill: parent

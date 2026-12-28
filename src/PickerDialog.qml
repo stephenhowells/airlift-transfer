@@ -122,6 +122,9 @@ Popup {
                 required property int index
                 width: ListView.view.width
                 height: Math.round(picker.ui * 2.3)
+                Accessible.role: Accessible.ListItem
+                Accessible.name: row.modelData.detail ? row.modelData.title + ", " + row.modelData.detail : row.modelData.title
+                Accessible.selected: row.index === list.currentIndex
                 // What the row's text sits on.
                 readonly property color surface: highlight.shown ? theme.selection : theme.background
 

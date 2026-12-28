@@ -21,7 +21,9 @@ public:
             config.insert("key", m_dir.filePath("key.pem"));
         }
         QFile file(m_dir.filePath("config.json"));
-        file.open(QIODevice::WriteOnly);
+        // Unwritten, the fake never starts and running() says so.
+        if (!file.open(QIODevice::WriteOnly))
+            return;
         file.write(QJsonDocument(config).toJson());
         file.close();
         m_process.setProcessChannelMode(QProcess::ForwardedErrorChannel);

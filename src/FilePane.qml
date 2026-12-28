@@ -253,6 +253,9 @@ Item {
                             textFormat: Text.PlainText
                             font.pixelSize: Math.round(view.ui * 0.86)
                             color: crumbHover.hovered ? view.fg : view.muted
+                            Accessible.role: Accessible.Link
+                            Accessible.name: crumb.modelData.name
+                            Accessible.onPressAction: view.pane.open(crumb.modelData.path)
                             HoverHandler { id: crumbHover; cursorShape: Qt.PointingHandCursor }
                             TapHandler {
                                 onTapped: {
@@ -323,6 +326,11 @@ Item {
             opacity: headings.wanted ? 1 : 0
             Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
             color: heading.sorted ? theme.quiet(0.75, theme.background) : view.muted
+            Accessible.role: Accessible.Button
+            Accessible.name: heading.text
+            Accessible.checkable: true
+            Accessible.checked: heading.sorted
+            Accessible.onPressAction: view.sortRequested(heading.field)
             HoverHandler { cursorShape: Qt.PointingHandCursor }
             TapHandler { onTapped: view.sortRequested(heading.field) }
         }
@@ -395,6 +403,12 @@ Item {
 
             width: ListView.view.width - 20
             height: view.rowHeight
+            // Read out as the row shows it: name, size or "Folder", date.
+            Accessible.role: Accessible.ListItem
+            Accessible.name: [row.displayName, row.folder ? qsTr("Folder") : view.bytes(row.size),
+                              dateLabel.visible ? dateLabel.text : "", row.arriving ? qsTr("Arriving") : ""]
+                             .filter((part) => part !== "").join(", ")
+            Accessible.selected: row.selected
 
             Rectangle {
                 anchors.fill: parent
@@ -597,6 +611,9 @@ Item {
             font.underline: true
             // Quiet, like the path: the accent is for focus and work in progress.
             color: detailsHover.hovered ? view.fg : view.muted
+            Accessible.role: Accessible.Button
+            Accessible.name: text
+            Accessible.onPressAction: view.detailsShown = !view.detailsShown
             HoverHandler { id: detailsHover; cursorShape: Qt.PointingHandCursor }
             TapHandler { onTapped: view.detailsShown = !view.detailsShown }
         }
@@ -617,6 +634,9 @@ Item {
             font.pixelSize: Math.round(view.ui * 0.86)
             font.underline: true
             color: copyHover.hovered ? view.fg : view.muted
+            Accessible.role: Accessible.Button
+            Accessible.name: text
+            Accessible.onPressAction: backend.copyText(view.pane.errorMessage + "\n" + view.pane.errorDetail)
             HoverHandler { id: copyHover; cursorShape: Qt.PointingHandCursor }
             TapHandler { onTapped: backend.copyText(view.pane.errorMessage + "\n" + view.pane.errorDetail) }
         }

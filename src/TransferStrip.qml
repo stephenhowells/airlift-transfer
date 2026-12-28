@@ -138,6 +138,10 @@ Item {
         objectName: "transferLine"
         anchors.fill: parent
         visible: strip.height > 0
+        // The line reads as its text; pressing it opens the list, as P does.
+        Accessible.role: Accessible.Button
+        Accessible.name: lineText.text
+        Accessible.onPressAction: strip.toggle()
         color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.03)
         Rectangle {
             anchors.left: parent.left
@@ -286,6 +290,9 @@ Item {
                 readonly property color surface: row.current && list.activeFocus ? theme.selection : theme.background
                 width: ListView.view.width - 20
                 height: Math.round(strip.ui * 2.2)
+                Accessible.role: Accessible.ListItem
+                Accessible.name: row.name + ", " + rowState.text
+                Accessible.selected: row.current
 
                 Rectangle {
                     anchors.fill: parent

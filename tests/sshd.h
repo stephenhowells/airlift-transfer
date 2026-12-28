@@ -41,10 +41,10 @@ public:
     }
     void authorize(const QString &key) {
         QFile file(path("authorized_keys"));
-        file.open(QIODevice::Append);
         QFile pub(key + ".pub");
-        pub.open(QIODevice::ReadOnly);
-        file.write(pub.readAll());
+        // A key that isn't authorized fails the sign-in that needs it.
+        if (file.open(QIODevice::Append) && pub.open(QIODevice::ReadOnly))
+            file.write(pub.readAll());
     }
     // "SHA256:…", as `ssh-keygen -l` prints a host key's.
     QString fingerprint(const QString &key) const {
@@ -65,7 +65,8 @@ public:
             m_port = probe.serverPort();
         }
         QFile config(path("sshd_config"));
-        config.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        if (!config.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return false;
         config.write(QStringLiteral("Port %1\nListenAddress 127.0.0.1\nHostKey %2\nPidFile %3\nAuthorizedKeysFile %4\n"
                                     "StrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
                                     "PubkeyAuthentication yes\nSubsystem sftp internal-sftp\nLogLevel ERROR\n%5")

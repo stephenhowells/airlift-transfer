@@ -333,6 +333,12 @@ videos() {
     truncate -s 2100M "$1/Videos/drone-flyover.mp4"
     touch -d '2026-12-20 16:40' "$1/Videos/"*
 }
+# Arabic chosen in Omarchy: the window reads right to left, in English,
+# since Airlift has no Arabic catalog.
+arabic() {
+    mkdir -p "$1/.config/omarchy"
+    echo ar > "$1/.config/omarchy/language"
+}
 # Sync: a site and an older backup of it, with a long name, a non-Latin
 # one, a file newer in the backup, extras there, and folders the default
 # rules leave alone.
@@ -432,6 +438,10 @@ shot error 1280x800 "" Documents/Locked Downloads
 shot many 1280x800 "End" Many Downloads
 shot help 1280x800 "?"
 shot menu 1280x800 "J Menu"
+shot options-menu 1280x800 "O"
+shot options-menu-light 1280x800 "D O"
+shot menu-rtl 1280x800 "J Menu" "" "" arabic
+shot options-menu-rtl 1280x800 "O" "" "" arabic
 shot go-to 1280x800 "Ctrl+P"
 shot servers 1280x800 "J J" "" "" with_servers
 shot new-server 1280x800 "N w e b" "" "" with_servers

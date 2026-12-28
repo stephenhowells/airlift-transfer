@@ -1626,9 +1626,13 @@ private slots:
         const auto dropAt = [&](const QList<QUrl> &urls, const QPoint &at, bool release = true) {
             QMimeData data;
             data.setUrls(urls);
+            // Qt 6.8 has only the QPoint constructors, which 6.12 deprecates.
+            QT_WARNING_PUSH
+            QT_WARNING_DISABLE_DEPRECATED
             QDragEnterEvent enter(at, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(window, &enter);
             QDragMoveEvent move(at, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+            QT_WARNING_POP
             QCoreApplication::sendEvent(window, &move);
             if (!release)
                 return move.isAccepted();
@@ -2777,7 +2781,7 @@ private slots:
         write(dir.filePath("report.pdf"), noise(3 << 20, 1));
         const QDateTime then = QDateTime::fromString("2026-11-02T08:15:00Z", Qt::ISODate);
         QFile source(dir.filePath("report.pdf"));
-        source.open(QIODevice::ReadWrite);
+        QVERIFY(source.open(QIODevice::ReadWrite));
         source.setFileTime(then, QFileDevice::FileModificationTime);
         source.close();
         LocalSend send;
@@ -2847,7 +2851,7 @@ private slots:
         write(dir.filePath("to/notes.md"), "old\n");
         QFile::setPermissions(dir.filePath("to/notes.md"), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
         QFile old(dir.filePath("to/notes.md"));
-        old.open(QIODevice::ReadWrite);
+        QVERIFY(old.open(QIODevice::ReadWrite));
         old.setFileTime(QDateTime::currentDateTime().addDays(-1), QFileDevice::FileModificationTime);
         old.close();
         LocalSend send;

@@ -1,0 +1,69 @@
+#!/bin/bash
+# Brings Airlift up to date: pulls the latest code, builds the package from
+# it and installs it with pacman. Run it from anywhere:
+#   ~/Code/airlift-transfer/bin/update
+set -euo pipefail
+
+# A file one of Airlift's own builds installed: its program, launcher entry,
+# icon or manual, told by what it holds.
+is_airlift() {
+    case $1 in
+        *.desktop) grep -q '^Exec=airlift-transfer' "$1" && grep -q '^Name=Airlift' "$1" ;;
+        *.svg) cmp -s "$1" share/airlift-transfer.svg ;;
+        *.1) grep -q '^\.TH AIRLIFT-TRANSFER' "$1" ;;
+        *) grep -qa 'qrc:/Main.qml' "$1" && grep -qa 'airlift-transfer' "$1" ;;
+    esac
+}
+
+# Everything is in a function that bash reads whole before running, so the
+# pull can replace this file while it runs.
+main() {
+    local root
+    root="$(cd "$(dirname "$0")/.." && pwd)"
+    cd "$root"
+
+    if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
+        echo "Your checkout has changes of its own, so nothing was updated:" >&2
+        git status --short --untracked-files=no >&2
+        exit 1
+    fi
+
+    echo "==> Pulling the latest Airlift"
+    git pull --ff-only
+
+    echo "==> Building and installing"
+    cd packaging
+    rm -f -- *.pkg.tar.zst
+    # -s installs what the build needs, -i the package, -c clears the build
+    # files away, and -f builds again even when the version is unchanged.
+    makepkg -sicf --noconfirm
+    cd "$root"
+
+    # A copy installed by hand into ~/.local (cmake --install) shows up in the
+    # launcher as a second, older Airlift, and is started in place of the
+    # package's: both come first on the PATH and in the launcher. Only once
+    # the package is in, and only files that are Airlift's, are moved aside,
+    # never deleted.
+    local old aside=~/.local/share/airlift-transfer/replaced
+    for old in ~/.local/bin/airlift-transfer ~/.local/share/applications/airlift-transfer.desktop \
+               ~/.local/share/icons/hicolor/scalable/apps/airlift-transfer.svg \
+               ~/.local/share/man/man1/airlift-transfer.1; do
+        [[ -e $old ]] || continue
+        if is_airlift "$old"; then
+            echo "==> Moving the old copy aside: $old"
+            mkdir -p "$aside"
+            mv -f -- "$old" "$aside/"
+        else
+            echo "==> Left alone, since it isn't Airlift's: $old"
+        fi
+    done
+
+    if pgrep -x airlift-transfer >/dev/null; then
+        echo "==> Airlift is open: quit it (Q) and open it again to use the new version."
+        echo "    Transfers carry on from where they stopped."
+    fi
+    echo "==> Airlift $(pacman -Q airlift-transfer | cut -d' ' -f2) is installed."
+}
+
+main "$@"
+exit

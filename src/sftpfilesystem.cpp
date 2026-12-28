@@ -91,6 +91,12 @@ void applySettings(ssh_session session, const SshSettings &settings) {
         ssh_options_set(session, SSH_OPTIONS_PROCESS_CONFIG, &processConfig);
         ssh_options_set(session, SSH_OPTIONS_KNOWNHOSTS, (dir + "/known_hosts").constData());
         ssh_options_set(session, SSH_OPTIONS_GLOBAL_KNOWNHOSTS, (dir + "/ssh_known_hosts").constData());
+        // libssh 0.11 looked for the default keys in the SSH folder given;
+        // 0.12 looks in the home folder's .ssh whatever it is told, so the
+        // folder's own keys go first by name. Identities are format strings,
+        // hence the doubled %.
+        for (const char *name : {"id_rsa", "id_ecdsa", "id_ed25519"})
+            ssh_options_set(session, SSH_OPTIONS_ADD_IDENTITY, (QByteArray(dir).replace("%", "%%") + "/" + name).constData());
         if (QFileInfo::exists(settings.sshDir + "/config"))
             ssh_options_parse_config(session, (dir + "/config").constData());
     } else {

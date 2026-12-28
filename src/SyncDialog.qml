@@ -226,6 +226,15 @@ Dialog {
                     readonly property color surface: entry.current ? theme.selection : theme.background
                     width: ListView.view.width
                     height: Math.round(dialog.ui * 2.2)
+                    // A tick box with what it would do, as the row reads.
+                    Accessible.role: entry.tickable ? Accessible.CheckBox : Accessible.ListItem
+                    Accessible.name: [entry.path, entry.detail !== "" ? entry.detail : entry.size >= 0 ? dialog.bytes(entry.size) : ""]
+                                     .filter((part) => part !== "").join(", ")
+                    Accessible.checkable: entry.tickable
+                    Accessible.checked: entry.ticked
+                    Accessible.selected: ListView.isCurrentItem
+                    Accessible.onToggleAction: dialog.sync.toggle(entry.index)
+                    Accessible.onPressAction: dialog.sync.toggle(entry.index)
 
                     Rectangle {
                         anchors.fill: parent

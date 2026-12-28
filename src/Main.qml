@@ -529,17 +529,39 @@ ApplicationWindow {
         property bool ticked: false
         // An on-and-off setting, said so to assistive technology.
         property bool toggle: false
+        // Its key, faint at the trailing end, so the menu teaches it, as
+        // Paper's do. A setting has its check there instead.
+        property string hint
         Accessible.checkable: menuItem.toggle
         Accessible.checked: menuItem.ticked
-        // Room for the check, so a long label never runs into it.
-        rightPadding: menuItem.toggle ? Math.round(win.ui * 2.6) : Math.round(win.ui * 1.1)
+        // Room for the check and the key, so a long label never runs into them.
+        readonly property real trailing: menuItem.toggle ? Math.round(win.ui * 2.6)
+                                         : menuItem.hint !== "" ? keyLabel.implicitWidth + Math.round(win.ui * 2.2) : Math.round(win.ui * 1.1)
+        // Mirroring moves the label, the key and the check, not the padding.
+        rightPadding: win.rightToLeft ? Math.round(win.ui * 1.1) : menuItem.trailing
+        leftPadding: win.rightToLeft ? menuItem.trailing : undefined
+        // A popup doesn't inherit the window's mirroring: right to left, the
+        // label starts at the right and the key and check end at the left.
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
         implicitHeight: Math.round(win.ui * 2.4)
         leftInset: 5
         rightInset: 5
-        background: RowHighlight { on: menuItem.highlighted; active: menuItem.enabled }
+        background: RowHighlight { id: menuRow; on: menuItem.highlighted; active: menuItem.enabled }
+        Label {
+            id: keyLabel
+            visible: menuItem.hint !== "" && !menuItem.toggle
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: parent.right
+            anchors.rightMargin: Math.round(win.ui * 1.1)
+            text: menuItem.hint
+            font.pixelSize: Math.round(win.ui * 0.82)
+            // Faint, and still readable on the row as it is lit.
+            color: theme.quiet(0.5, menuRow.shown ? theme.selection : theme.background, 4.5)
+            opacity: menuItem.enabled ? 1 : 0.5
+        }
         LineIcon {
             visible: menuItem.ticked
-            LayoutMirroring.enabled: menuItem.mirrored
             anchors.verticalCenter: parent.verticalCenter
             anchors.right: parent.right
             anchors.rightMargin: Math.round(win.ui * 1.1)
@@ -584,7 +606,7 @@ ApplicationWindow {
     AirliftMenu {
         id: optionsMenu
         objectName: "optionsMenu"
-        AirliftMenuItem { text: qsTr("New Server…"); onTriggered: serverDialog.create() }
+        AirliftMenuItem { text: qsTr("New Server…"); hint: "N"; onTriggered: serverDialog.create() }
         AirliftMenuItem {
             // Places are this computer's folders.
             readonly property bool pinned: backend.places.some((place) => place.path === win.focused.path)
@@ -599,9 +621,9 @@ ApplicationWindow {
             text: qsTr("Edit This Server…")
             onTriggered: serverDialog.edit(win.focused.source)
         }
-        AirliftMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
-        AirliftMenuItem { text: qsTr("Go to Folder…"); onTriggered: win.focusedView.openPath() }
-        AirliftMenuItem { text: qsTr("Sync Folders…"); onTriggered: win.openSync() }
+        AirliftMenuItem { text: qsTr("New Folder…"); hint: "Shift+N"; onTriggered: win.newFolder() }
+        AirliftMenuItem { text: qsTr("Go to Folder…"); hint: "Ctrl+L"; onTriggered: win.focusedView.openPath() }
+        AirliftMenuItem { text: qsTr("Sync Folders…"); hint: "S"; onTriggered: win.openSync() }
         AirliftSeparator {}
         AirliftMenuItem {
             text: qsTr("Show Hidden Files")
@@ -625,9 +647,47 @@ ApplicationWindow {
         AirliftSeparator {}
         AirliftMenuItem {
             text: theme.light ? qsTr("Switch to Dark") : qsTr("Switch to Light")
+            hint: "D"
             onTriggered: theme.toggleAppearance()
         }
-        AirliftMenuItem { text: qsTr("Keyboard Shortcuts"); onTriggered: help.open() }
+        AirliftMenuItem { text: qsTr("Keyboard Shortcuts"); hint: "?"; onTriggered: help.open() }
+        // A colophon at the foot, as Paper has: the app's name and version,
+        // small and quiet, there to read and not to choose.
+        Item {
+            objectName: "versionLine"
+            enabled: false
+            implicitWidth: colophon.implicitWidth + Math.round(win.ui * 2.2)
+            implicitHeight: Math.round(win.ui * 2)
+            Accessible.role: Accessible.StaticText
+            Accessible.name: qsTr("Airlift %1").arg(Qt.application.version)
+            // Where the rows' labels start: at the right, right to left, but
+            // read in its own order, as the name and number are Latin.
+            Row {
+                id: colophon
+                anchors.left: win.rightToLeft ? undefined : parent.left
+                anchors.right: win.rightToLeft ? parent.right : undefined
+                anchors.leftMargin: Math.round(win.ui * 1.1) + 1
+                anchors.rightMargin: Math.round(win.ui * 1.1)
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.verticalCenterOffset: Math.round(win.ui * 0.1)
+                spacing: Math.round(win.ui * 0.3)
+                readonly property color ink: theme.quiet(0.45, theme.background, 4.5)
+                Label {
+                    text: "Airlift"
+                    font.pixelSize: Math.round(win.ui * 0.74)
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 0.3
+                    color: colophon.ink
+                }
+                Label {
+                    text: Qt.application.version
+                    font.pixelSize: Math.round(win.ui * 0.74)
+                    font.letterSpacing: 0.3
+                    font.features: { "tnum": 1 }
+                    color: colophon.ink
+                }
+            }
+        }
     }
 
     // A transfer's actions by pointer, as the list's keys do them.
@@ -647,9 +707,10 @@ ApplicationWindow {
             visible: transferMenu.phase !== 5
             height: visible ? implicitHeight : 0
             text: transferMenu.phase === 3 ? qsTr("Carry On") : qsTr("Pause")
+            hint: "Space"
             onTriggered: transferMenu.phase === 3 ? backend.transfers.resume(transferMenu.row) : backend.transfers.pause(transferMenu.row)
         }
-        AirliftMenuItem { text: qsTr("Try Again"); enabled: transferMenu.phase === 5; onTriggered: backend.transfers.retry(transferMenu.row) }
+        AirliftMenuItem { text: qsTr("Try Again"); hint: "R"; enabled: transferMenu.phase === 5; onTriggered: backend.transfers.retry(transferMenu.row) }
         AirliftMenuItem {
             text: qsTr("Show Details")
             enabled: transferMenu.phase === 5
@@ -665,6 +726,7 @@ ApplicationWindow {
         AirliftSeparator {}
         AirliftMenuItem {
             text: transferMenu.phase === 5 ? qsTr("Dismiss") : qsTr("Cancel")
+            hint: "X"
             onTriggered: backend.transfers.cancel(transferMenu.row)
         }
     }
@@ -715,20 +777,21 @@ ApplicationWindow {
             rowMenu.folder = win.focused.model.isFolder(win.focused.currentIndex)
             win.popupAt(rowMenu, at)
         }
-        AirliftMenuItem { text: qsTr("Open"); enabled: !rowMenu.many; onTriggered: win.openCurrent() }
-        AirliftMenuItem { text: qsTr("Info"); enabled: !rowMenu.many; onTriggered: win.showInfo() }
-        AirliftMenuItem { text: qsTr("Preview"); enabled: !rowMenu.many && !rowMenu.folder; onTriggered: win.showPreview() }
-        AirliftMenuItem { text: qsTr("Edit"); enabled: !rowMenu.many && !rowMenu.folder; onTriggered: backend.edit(rowMenu.side) }
-        AirliftMenuItem { text: qsTr("Rename…"); onTriggered: win.rename() }
+        AirliftMenuItem { text: qsTr("Open"); hint: "Enter"; enabled: !rowMenu.many; onTriggered: win.openCurrent() }
+        AirliftMenuItem { text: qsTr("Info"); hint: "I"; enabled: !rowMenu.many; onTriggered: win.showInfo() }
+        AirliftMenuItem { text: qsTr("Preview"); hint: "Space"; enabled: !rowMenu.many && !rowMenu.folder; onTriggered: win.showPreview() }
+        AirliftMenuItem { text: qsTr("Edit"); hint: "E"; enabled: !rowMenu.many && !rowMenu.folder; onTriggered: backend.edit(rowMenu.side) }
+        AirliftMenuItem { text: qsTr("Rename…"); hint: "F2"; onTriggered: win.rename() }
         // T, by pointer.
         AirliftMenuItem {
             objectName: "rowSend"
             text: qsTr("Send to the Other Pane")
+            hint: "T"
             onTriggered: backend.transfer(rowMenu.side, win.focused.selection())
         }
         AirliftSeparator {}
-        AirliftMenuItem { text: qsTr("Copy Link"); onTriggered: backend.copyLink(rowMenu.side) }
-        AirliftMenuItem { text: qsTr("Copy Path"); onTriggered: backend.copyPath(rowMenu.side) }
+        AirliftMenuItem { text: qsTr("Copy Link"); hint: "C"; onTriggered: backend.copyLink(rowMenu.side) }
+        AirliftMenuItem { text: qsTr("Copy Path"); hint: "Shift+C"; onTriggered: backend.copyPath(rowMenu.side) }
         AirliftSeparator {}
         AirliftMenuItem {
             text: qsTr("Permissions…")
@@ -736,9 +799,10 @@ ApplicationWindow {
             onTriggered: win.changePermissions()
         }
         AirliftSeparator {}
-        AirliftMenuItem { text: qsTr("New Folder…"); onTriggered: win.newFolder() }
+        AirliftMenuItem { text: qsTr("New Folder…"); hint: "Shift+N"; onTriggered: win.newFolder() }
         AirliftMenuItem {
             text: (win.focused.capabilities & win.canTrash) ? qsTr("Move to Trash…") : qsTr("Delete…")
+            hint: "Del"
             onTriggered: win.askDelete()
         }
     }

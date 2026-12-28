@@ -64,7 +64,7 @@ QByteArray sha256(const QString &path) {
 
 void writeFile(const QString &path, const QByteArray &bytes) {
     QFile file(path);
-    file.open(QIODevice::WriteOnly);
+    QVERIFY2(file.open(QIODevice::WriteOnly), qPrintable(path));
     file.write(bytes);
 }
 
@@ -517,7 +517,8 @@ private slots:
 
         const auto openssh = [&](const QString &command) {
             QFile batch(sshd.path("batch"));
-            batch.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            if (!batch.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                return qint64(-1);
             batch.write(command.toUtf8());
             batch.close();
             QElapsedTimer timer;
@@ -694,7 +695,7 @@ private slots:
         QTRY_VERIFY(QFile::exists(socket));
         // ssh-add reads the passphrase from SSH_ASKPASS when it has no terminal.
         QFile askpass(sshd.path("askpass"));
-        askpass.open(QIODevice::WriteOnly);
+        QVERIFY(askpass.open(QIODevice::WriteOnly));
         askpass.write("#!/bin/sh\necho 'only the agent knows'\n");
         askpass.close();
         askpass.setPermissions(QFile::ReadOwner | QFile::ExeOwner);
@@ -726,7 +727,7 @@ private slots:
         sshd.authorize(key);
         QVERIFY(sshd.start());
         QFile config(sshd.clientDir() + "/config");
-        config.open(QIODevice::WriteOnly);
+        QVERIFY(config.open(QIODevice::WriteOnly));
         config.write(QStringLiteral("Include config.d/*\n\nHost other\n  HostName 192.0.2.1\n\nHost staging\n  HostName 127.0.0.1\n  Port %1\n"
                                     "  User %2\n  IdentityFile %3\n\nHost *\n  ServerAliveInterval 30\n")
                          .arg(sshd.port())
@@ -736,7 +737,7 @@ private slots:
         // Included files count where the Include is; patterns aren't hosts.
         QDir(sshd.clientDir()).mkpath("config.d");
         QFile work(sshd.clientDir() + "/config.d/work");
-        work.open(QIODevice::WriteOnly);
+        QVERIFY(work.open(QIODevice::WriteOnly));
         work.write("Host db web-*\n  User deploy\n");
         work.close();
         QCOMPARE(sshConfigHosts(config.fileName()), QStringList({"db", "other", "staging"}));
@@ -765,12 +766,12 @@ private slots:
         // The server's files are the test's own temporary folder.
         const QString root = sshd.path("site");
         QDir().mkpath(root + "/assets/img");
-        QFile(root + "/assets/img/logo.png").open(QIODevice::WriteOnly);
+        QVERIFY(QFile(root + "/assets/img/logo.png").open(QIODevice::WriteOnly));
         QFile index(root + "/index.html");
-        index.open(QIODevice::WriteOnly);
+        QVERIFY(index.open(QIODevice::WriteOnly));
         index.write(QByteArray(12000, 'x'));
         index.close();
-        QFile(root + "/写真\nnotes.txt").open(QIODevice::WriteOnly);
+        QVERIFY(QFile(root + "/写真\nnotes.txt").open(QIODevice::WriteOnly));
         QFile::link(root + "/assets", root + "/latest");
         QFile::link(root + "/nowhere", root + "/broken");
 
@@ -890,7 +891,7 @@ private slots:
         QVERIFY(jump.start());
         QFile::copy(key, target.clientDir() + "/id_ed25519");
         QFile config(target.clientDir() + "/config");
-        config.open(QIODevice::WriteOnly);
+        QVERIFY(config.open(QIODevice::WriteOnly));
         config.write(QStringLiteral("Host bastion\n  HostName 127.0.0.1\n  Port %1\n  User %3\n  IdentityFile %4\n\n"
                                     "Host inside\n  HostName localhost\n  Port %2\n  User %3\n  IdentityFile %4\n  ProxyJump bastion\n")
                          .arg(jump.port())

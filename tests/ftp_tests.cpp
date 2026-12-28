@@ -48,7 +48,7 @@ QByteArray readFile(const QString &path) {
 
 void writeFile(const QString &path, const QByteArray &bytes) {
     QFile file(path);
-    file.open(QIODevice::WriteOnly);
+    QVERIFY2(file.open(QIODevice::WriteOnly), qPrintable(path));
     file.write(bytes);
 }
 
@@ -494,6 +494,7 @@ private slots:
         QCOMPARE(asker.asked[0]["kind"].toString(), QString("hostKey"));
         QCOMPARE(asker.asked[0]["fingerprint"].toString().remove('\n'), "SHA-256 " + FakeFtp::fingerprint(fake.certificate()));
         QVERIFY2(asker.asked[0]["message"].toString().contains("signed its own certificate"), qPrintable(asker.asked[0]["message"].toString()));
+        QVERIFY2(asker.asked[0]["message"].toString().contains("Issued to 127.0.0.1, valid until"), qPrintable(asker.asked[0]["message"].toString()));
         QCOMPARE(asker.asked[1]["kind"].toString(), QString("secret"));
         QVERIFY(pin.startsWith("sha256//"));
         QCOMPARE(fingerprint, FakeFtp::fingerprint(fake.certificate()));

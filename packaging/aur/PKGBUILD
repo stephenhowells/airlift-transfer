@@ -1,0 +1,51 @@
+# Maintainer: Stephen Howells <stephen@howells.cc>
+#
+# The AUR package: builds a tagged release from GitHub. For a new release,
+# tag v<version> on GitHub, set pkgver to it and pkgrel to 1, then run
+# `makepkg --printsrcinfo > .SRCINFO` and push both files to the AUR.
+# (../PKGBUILD builds your own checkout instead, for bin/update.)
+
+pkgname=airlift-transfer
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A calm, keyboard-first file transfer app for SFTP, FTP, S3 and R2 on Wayland, tuned for Omarchy'
+arch=('x86_64')
+url='https://github.com/stephenhowells/airlift-transfer'
+license=('MIT' 'OFL-1.1')
+depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'libssh' 'libsecret' 'sqlite' 'curl' 'openssl'
+         'hicolor-icon-theme')
+optdepends=('gnome-keyring: keep passwords and keys in a keyring rather than for the session only')
+makedepends=('cmake' 'git')
+# The tests run a real sshd on a loopback port and the Python fakes for S3
+# and FTP, and the window tests draw Arabic and fallback text, so they need
+# fonts that cover it even in a clean chroot.
+checkdepends=('dbus' 'openssh' 'python' 'noto-fonts' 'ttf-liberation')
+source=("airlift-transfer::git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+build() {
+  cmake -S airlift-transfer -B build -DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build
+}
+
+check() {
+  # A session bus of the tests' own, with nothing to start: on a desktop the
+  # usual one would wake its portals and keyring for the tests.
+  cat > bus.conf <<'BUS'
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+BUS
+  dbus-run-session --config-file=bus.conf -- ctest --test-dir build --output-on-failure
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}

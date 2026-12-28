@@ -63,12 +63,18 @@ target_link_libraries(airlift_ftp_tests PRIVATE airlift_core Qt6::Test)
 add_test(NAME airlift_ftp_tests COMMAND airlift_ftp_tests)
 set_tests_properties(airlift_ftp_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 
+# Against real servers and buckets (see the file's header). Built, but not
+# run by ctest: CI has nothing to point it at.
+add_executable(airlift_live_tests tests/live_tests.cpp)
+target_link_libraries(airlift_live_tests PRIVATE airlift_core Qt6::Test)
+
 # `cmake --install build --prefix ~/.local` puts the app in the launcher
 # before it is packaged; a package installs the same files under /usr.
 include(GNUInstallDirs)
 install(TARGETS airlift-transfer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/airlift-transfer.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/airlift-transfer.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES share/airlift-transfer.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/airlift-transfer)
 # The font is compiled into the binary; its licence goes with it.
 install(FILES src/fonts/InstrumentSans-OFL.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/airlift-transfer)

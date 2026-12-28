@@ -165,7 +165,11 @@ Each is the quieter option, and cheap to change.
 - **A form password is held until the server takes it**; S3 secret keys and session tokens from the form go to the keyring at once, because S3 has no prompt to fall back on if a held one were lost before the first connection.
 - **"Press P" shows only while the transfer list is closed**; a batch's failure message (and its desktop notification) no longer carries it.
 - **An S3 rename never deletes an original that changed after it was copied**: each delete carries the copied ETag (`If-Match`, or `<ETag>` in DeleteObjects; AWS honours both since September 2025, other services may ignore them).
-- **The test and release workflows** and the AUR files arrive in phase 8, as the brief orders; `packaging/PKGBUILD`, which `bin/update` builds, comes with phase 1.
+- **Releases follow Paper's** step for step: a signed pacman repository on the `repo` release, each tag's package on its own release, the AUR package ready in `packaging/aur`, and CI on Arch rolling and on an archived snapshot. The package depends on `openssl` directly (FTPS certificate pins) and suggests `gnome-keyring`, since without a keyring secrets last the session only. Its checks need `openssh` and `python` for the test servers.
+- **Every menu row shows its key**, faint at its trailing end, as Paper's do; a setting's row shows its check there instead. The options menu ends with Paper's colophon, "Airlift 0.1.0", small and quiet.
+- **Screen readers hear rows as they look**: a file row says its name, size or "Folder", and date; a sync row is a tick box with what it would do; the path's steps are links, the column headings sort buttons, and a notice is announced as it appears.
+- **`--help` and `--version`** come from `QCommandLineParser`, as Paper's do, in English like the option names; `man airlift-transfer` lists the keys and files.
+- **Live tests** (`airlift_live_tests`) run only the services whose variables are set, fail when none is, and work in a new folder they delete, as Paper's do against a real Miniflux. SFTP uses the person's own `~/.ssh` and refuses an unknown host rather than asking.
 
 ## Sources checked for this plan
 
